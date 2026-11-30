@@ -23,6 +23,106 @@
 
 ---
 
+## Підключити з Git або з архіву (найпростіше)
+
+У наборі є головний скіл `SKILL.md` (корінь архіву) і `bootstrap.sh`. Скіл сам пояснює агентові, як поставити команду на комп'ютер, тому достатньо дати посилання або архів і сказати «встанови».
+
+### З Git
+Один раз: поклади набір у репозиторій (`git add -A && git commit && git push`). Далі в будь-якому чаті Claude Code чи Codex:
+```
+Встанови Claude Team Kit з https://github.com/ТВІЙ_НІК/claude-team-kit
+(склонуй у ~/.team-kit/src, виконай bash install.sh, перевір pipeline.mjs doctor)
+```
+Або самому в терміналі, однією командою:
+```
+curl -fsSL https://raw.githubusercontent.com/ТВІЙ_НІК/claude-team-kit/main/bootstrap.sh | bash -s -- --repo https://github.com/ТВІЙ_НІК/claude-team-kit.git
+```
+Для приватного репозиторію потрібен доступ git на цьому комп'ютері (ключ SSH або токен); команду `curl` тоді заміни на `git clone` + `bash bootstrap.sh`. Оновлення: `node ~/.team-kit/src/bin/team-kit.mjs update`.
+
+### З архіву
+Поклади zip у Downloads і напиши в чат:
+```
+Встанови Claude Team Kit з архіву ~/Downloads/claude-team-kit.zip: виконай bash bootstrap.sh --zip з нього (розпакуй, потім bash install.sh) і перевір pipeline.mjs doctor
+```
+Або в терміналі: `unzip ~/Downloads/claude-team-kit.zip -d /tmp/k && bash /tmp/k/claude-team-kit/bootstrap.sh --zip ~/Downloads/claude-team-kit.zip`.
+
+Після установки перезапусти Claude Code і Codex.
+
+### Чому не «лише скіл»
+Ролі агентів звертаються до локального рушія `~/.claude/pipeline/pipeline.mjs`. Якщо доставити лише `SKILL.md` або лише файли ролей, рушія не буде, і вони не працюватимуть як у тебе. Тому головний `SKILL.md` є установником: він шукає `install.sh` поруч, а якщо його нема, просить посилання або архів і ставить усе разом. Це працює лише там, де в агента є термінал і Node 18+.
+
+### Для маркетплейсів (Agensi та подібних)
+Вони шукають `SKILL.md` у архіві. Тепер головним буде кореневий `claude-team-kit` (він описує команду й установку), а `skills/iphone-duo` залишиться вкладеним. Чи передасть маркетплейс разом зі скілом решту файлів (`install.sh`, рушій), я не перевіряв: це треба випробувати на тестовому проєкті, як описано вище. Якщо передасть лише `SKILL.md`, скіл попросить у покупця посилання на репозиторій або архів. У описі товару чесно напиши: потрібен термінал, Node 18+ і git; мобільне тестування лише на macOS з Xcode.
+
+## Швидка установка через MCP (для віддалених середовищ)
+
+Набір можна підключити як MCP-сервер `team-kit`: один раз прописуєш його в Claude Code і Codex, а він сам ставить агентів, команди й скіли у те середовище, де запущений (твій Mac, віддалена сесія, інший комп'ютер).
+
+### 1. Поклади набір у GitHub (один раз)
+```
+cd ~/Documents/GitHub/claude-team-kit     # розпакуй сюди новий zip поверх
+git add -A && git commit -m "Team Kit 3.0: MCP" && git push
+```
+Репозиторій може бути приватним, але тоді в кожному середовищі має бути доступ до нього (git-ключ або токен).
+
+### 2. Підключи MCP
+З локального клону (найпростіше на твоєму Mac):
+```
+node ~/Documents/GitHub/claude-team-kit/bin/team-kit.mjs register
+```
+Команда сама виконає `claude mcp add` і `codex mcp add`. Або вручну:
+```
+claude mcp add --scope user team-kit -- node ~/Documents/GitHub/claude-team-kit/bin/team-kit.mjs mcp --auto-install
+codex  mcp add team-kit -- node ~/Documents/GitHub/claude-team-kit/bin/team-kit.mjs mcp --auto-install
+```
+Без локального клону (будь-яке середовище з Node 18+ і доступом до GitHub):
+```
+claude mcp add --scope user team-kit -- npx -y github:ТВІЙ_НІК/claude-team-kit mcp --auto-install
+codex  mcp add team-kit -- npx -y github:ТВІЙ_НІК/claude-team-kit mcp --auto-install
+```
+Те саме для Codex у файлі `~/.codex/config.toml`:
+```
+[mcp_servers.team-kit]
+command = "npx"
+args = ["-y", "github:ТВІЙ_НІК/claude-team-kit", "mcp", "--auto-install"]
+```
+
+### 3. Що відбувається далі
+- При старті сервер з `--auto-install` перевіряє позначку `~/.claude/.team-kit.json`. Немає або стара версія (копія) → ставить агентів у `~/.claude`, а якщо знайдено `agy`/`codex`, то й команди-скіли для них. Така сама версія → нічого не робить.
+- **Після першої установки перезапусти сесію**: агентів і команди клієнт читає при старті.
+- Локальну link-установку (`bash install.sh --link`) сервер не перезаписує: він пише про це в лог і пропускає.
+- Можна й без перезапуску: попроси в чаті «встановити team-kit», і клієнт викличе інструмент `team_kit_install`.
+
+### 4. Що дає сам MCP-сервер
+| Що | Призначення |
+|---|---|
+| `team_kit_status` | чи встановлено, яка версія |
+| `team_kit_install` / `team_kit_uninstall` | установка й видалення з чату |
+| `team_kit_pipeline` | запуск рушія (`who`, `status`, `pretest`…) у папці проєкту, навіть без установки |
+| `team_kit_agent` | текст ролі агента для середовищ без субагентів |
+| Промпти | усі команди (`feature`, `fix`, `pretest`…); у Claude Code це `/mcp__team-kit__feature` |
+| Ресурси | `teamkit://agents/<ім'я>`, `teamkit://pipeline/PIPELINE` та інші правила |
+
+### 5. Як видалити вже наявних агентів
+Спершу подивись, що буде видалено, потім видали:
+```
+cd ~/Documents/GitHub/claude-team-kit
+bash uninstall.sh --dry-run
+bash uninstall.sh
+```
+Це прибирає агентів, команди, скіли, рушій у `~/.claude`, хук і блок правил у `settings.json` та `CLAUDE.md` (їхні копії `*.bak.*` лишаються), а також команди-скіли в `~/.agents/skills` і `~/.gemini/antigravity-cli/skills`. Файли проєктів (`.pipeline/`, `workspace.json`, специфікації) не чіпаються. Після цього підключи MCP (крок 2) і перезапусти Claude Code / Codex.
+
+Якщо були зареєстровані старі MCP: `claude mcp remove team-kit --scope user` і `codex mcp remove team-kit`.
+
+### 6. Перевірка файлів набору
+```
+node ~/Documents/GitHub/claude-team-kit/bin/team-kit.mjs lint
+```
+Перевіряє, що в кожного агента збігаються `name` і ім'я файлу, є опис, `model` та `tools`; що в команд є `description`; що в скілів `name` дорівнює назві папки. Корисно запускати перед `git push`.
+
+### Не перевірено
+Я перевіряв протокол і установку на підставних `claude`/`codex`, а не на справжніх клієнтах. Тому невідомо: чи Codex показує MCP-промпти як команди; точний синтаксис `codex mcp add` у твоїй версії; чи підхоплює Claude Code агентів без перезапуску (ні, потрібен перезапуск); робота `npx github:…` у приватному репозиторії зі сторонніх середовищ.
+
 ## Частина A. Один раз на комп'ютер
 
 ### A1. Перевір, що є Node.js і git

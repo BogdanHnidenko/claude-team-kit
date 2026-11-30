@@ -5,17 +5,21 @@
 #   bash install.sh          copy files
 #   bash install.sh --link   symlink files (edit the kit repo → changes apply everywhere)
 #   bash install.sh --no-adapt   не ставити команди й скіли для Gemini (agy) і Codex
+#   bash install.sh --hosts gemini,codex   для яких ШІ ставити команди-скіли (за замовчуванням: auto, за знайденими CLI)
 set -euo pipefail
 
 KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEST="${CLAUDE_HOME:-$HOME/.claude}"
 MODE="copy"
 ADAPT=1
-for arg in "$@"; do
-  case "$arg" in
+HOSTS_ARG="auto"
+while [ $# -gt 0 ]; do
+  case "$1" in
     --link) MODE="link" ;;
     --no-adapt) ADAPT=0 ;;
+    --hosts) shift; HOSTS_ARG="${1:-auto}" ;;
   esac
+  shift
 done
 STAMP="$(date +%s)"
 
@@ -81,12 +85,16 @@ node "$DEST/pipeline/pipeline.mjs" install-memory "$DEST/CLAUDE.md"
 
 # Команди й скіли набору для Gemini (agy) і Codex: ті самі /feature, /fix, /pretest… (ставляться, якщо ці CLI знайдено)
 if [ "$ADAPT" = "1" ]; then
-  node "$DEST/pipeline/pipeline.mjs" adapt --host auto || echo "  ⚠ adapt не вдався: node ~/.claude/pipeline/pipeline.mjs adapt"
+  node "$DEST/pipeline/pipeline.mjs" adapt --host "$HOSTS_ARG" || echo "  ⚠ adapt не вдався: node ~/.claude/pipeline/pipeline.mjs adapt"
 fi
+
+# позначка установки: за нею MCP-сервер знає версію й не перезаписує локальну link-установку
+VERSION="$(node -p "require('$KIT/package.json').version" 2>/dev/null || echo unknown)"
+node -e 'const fs=require("fs");fs.writeFileSync(process.argv[1],JSON.stringify({version:process.argv[2],mode:process.argv[3],kit:process.argv[4],installedAt:new Date().toISOString()},null,2)+"\n")' "$DEST/.team-kit.json" "$VERSION" "$MODE" "$KIT"
 
 cat <<EOF
 
-✔ Done. In any project (Claude Code, Gemini agy or Codex: the same commands):
+✔ Done (v$VERSION). In any project (Claude Code, Gemini agy or Codex: the same commands):
   1. cd <workspace root>  &&  claude   (or agy / codex)
   2. /pipeline-init   (scans everything; or /pipeline-init-web, /pipeline-init-mobile)
   3. /feature <what to build>      /pretest — the Pretester alone

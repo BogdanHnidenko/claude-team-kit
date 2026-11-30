@@ -1,0 +1,11 @@
+{
+  "name": "claude-team-kit",
+  "version": "3.0.0",
+  "description": "Команда AI-агентів (PM, розробники, претестер, тестувальник) для Claude Code, Codex і Gemini: установка однією командою та MCP-сервер",
+  "type": "module",
+  "bin": { "team-kit": "bin/team-kit.mjs" },
+  "files": ["bin", "mcp", "agents", "commands", "skills", "pipeline", "install.sh", "uninstall.sh", "bootstrap.sh", "SKILL.md", "README.md"],
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED",
+  "private": true
+}
