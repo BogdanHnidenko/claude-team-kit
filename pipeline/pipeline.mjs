@@ -2208,6 +2208,65 @@ function writeScopeProblem(root, ws, agent, rel) {
   return null;
 }
 
+/** Команди, які скаут може запускати в Bash (лише читання). */
+const SCOUT_COMMANDS = new Set(['cat', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'rg', 'ls', 'find', 'wc', 'sed', 'git', 'pwd', 'tree', 'file', 'stat', 'sort', 'uniq', 'cut', 'jq', 'diff', 'basename', 'dirname', 'realpath', 'echo', 'node']);
+/** Підкоманди git, що нічого не змінюють. */
+const SCOUT_GIT = new Set(['show', 'log', 'diff', 'blame', 'grep', 'ls-files', 'ls-tree', 'status', 'rev-parse', 'shortlog', 'describe', 'cat-file']);
+/** Команди рушія, які скаут може викликати. */
+const SCOUT_PL = /pipeline\.mjs\s+(services|conventions|current|status|owner|who|detect)\b/;
+
+/** Чому команда скаута не є «лише читанням» (null — можна). */
+function readOnlyProblem(cmd) {
+  // безпечні перенаправлення прибираємо, решта перенаправлень — запис у файл
+  const c = cmd.replace(/\d?>\s*\/dev\/null|2>&1/g, '');
+  if (/`|\$\(/.test(c)) return 'no command substitution ($(...) or backticks)';
+  if (/(^|[^<])>/.test(c) || /\btee\b/.test(c)) return 'no output redirection: you write only .pipeline/<id>/context.md with your Write tool';
+  for (const seg of c.split(/\|\||&&|;|\||\n/).map((x) => x.trim()).filter(Boolean)) {
+    const words = seg.replace(/^(\w+=\S*\s+)+/, '').split(/\s+/);
+    const bin = path.basename(words[0] ?? '');
+    if (!SCOUT_COMMANDS.has(bin)) return `"${bin}" is not a read-only command`;
+    if (bin === 'git' && !SCOUT_GIT.has(words.find((w, i) => i > 0 && !w.startsWith('-')) ?? '')) return 'only read-only git: show, log, diff, blame, grep, ls-files, status';
+    if (bin === 'sed' && (!words.includes('-n') || words.some((w) => /^-[a-zA-Z]*i/.test(w)))) return 'sed only as "sed -n" (reading), never -i';
+    if (bin === 'find' && words.some((w) => /^-(delete|exec|execdir|ok|fprint)/.test(w))) return 'find without -delete / -exec';
+    if (bin === 'node' && !SCOUT_PL.test(seg)) return 'node only for read-only pipeline commands (services, conventions, current, status, owner)';
+  }
+  return null;
+}
+
+/** Дії головної сесії, які означають «оркестратор сам досліджує код». */
+function isOrchestratorDigging(tool, input, root) {
+  if (tool === 'Grep' || tool === 'Glob') return true;
+  if (tool === 'Read') {
+    const rel = cleanPath(path.relative(root, path.resolve(input.cwd || root, String(input.tool_input?.file_path ?? ''))));
+    return !/^(\.pipeline\/|docs\/)/.test(rel) && !/(^|\/)(CLAUDE|AGENTS)\.md$/.test(rel);
+  }
+  if (tool === 'Bash') {
+    const cmd = String(input.tool_input?.command ?? '');
+    return !/pipeline\.mjs/.test(cmd) && (/node_modules/.test(cmd) || /(^|[;&|]\s*)(cat|head|tail|sed|grep|rg|find)\b|\bgit\s+(show|log|diff|blame)\b/.test(cmd));
+  }
+  return false;
+}
+
+/** Лічильник досліджень оркестратора у відкритій задачі: нагадування кожні N читань, жорсткий ліміт — лише якщо заданий. */
+function orchestratorWatch(input, root) {
+  const ws = readJson(path.join(root, MANIFEST_REL), {});
+  const tasks = readJson(tasksPath(root), { tasks: [] }).tasks ?? [];
+  const open = tasks.filter((t) => t.status === 'IN_PROGRESS').sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))[0];
+  if (!open || !isOrchestratorDigging(String(input.tool_name ?? ''), input, root)) return null;
+  const dir = path.join(root, '.pipeline', '.agents');
+  const file = path.join(dir, `main-${String(input.session_id ?? 'x').replace(/[^\w.-]/g, '_')}.json`);
+  const prev = readJson(file, {});
+  const st = prev.task === open.id ? prev : { task: open.id, reads: 0 };
+  st.reads++;
+  try { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(file, JSON.stringify(st)); } catch { /* не критично */ }
+  const every = Number(ws.pipeline?.orchestratorReadWarn ?? 10);
+  const hard = Number(ws.pipeline?.orchestratorReadLimit ?? 0);
+  const advice = `Investigation is not the orchestrator's job: call team-scout again with exact questions (it has read-only Bash: git show/log, grep, node_modules sources) or give the developer "find the root cause and fix" with the symptoms. Read only .pipeline/${open.id}/context.md and specs yourself.`;
+  if (hard && st.reads > hard) return ['deny', `Orchestrator read limit (${hard}) for task ${open.id} reached. ${advice}`];
+  if (st.reads % every === 0) return [null, `Note: you (the orchestrator, the most expensive model) have done ${st.reads} code reads/searches yourself in task ${open.id}. ${advice}`];
+  return null;
+}
+
 /** Відповідь hook PreToolUse: заборона з поясненням для агента або додатковий контекст. */
 function preToolOutput(decision, text) {
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...(decision ? { permissionDecision: decision, permissionDecisionReason: text } : { additionalContext: text }) } }));
@@ -2220,7 +2279,15 @@ function cmdAgentGuard() {
   let input = {};
   try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
   const agent = String(input.agent_type ?? '');
-  if (!MODEL_MATRIX[agent]) process.exit(0); // оркестратор і чужі агенти — без обмежень
+  if (!agent && !input.agent_id) { // головна сесія (оркестратор): лише лічильник власних розслідувань
+    const root = findRoot(input.cwd || process.cwd());
+    /** Нагадування або заборона для оркестратора. */
+    let out = null;
+    try { out = root ? orchestratorWatch(input, root) : null; } catch { out = null; }
+    if (out) preToolOutput(out[0], out[1]);
+    process.exit(0);
+  }
+  if (!MODEL_MATRIX[agent]) process.exit(0); // чужі агенти — без обмежень
   const root = findRoot(input.cwd || process.cwd());
   if (!root) process.exit(0);
   const ws = readJson(path.join(root, MANIFEST_REL), null);
@@ -2236,6 +2303,9 @@ function cmdAgentGuard() {
   let out = null;
   if (st.calls > limit) {
     out = ['deny', `Tool-call limit for ${agent} reached (${limit}). Stop now: do not call more tools. Reply with STATUS: BLOCKED, what is done, what is left and why it took so long.`];
+  } else if (tool === 'Bash' && agent === 'team-scout') { // скаут: shell лише для читання
+    const problem = readOnlyProblem(String(input.tool_input?.command ?? ''));
+    if (problem) out = ['deny', `team-scout has a read-only shell: ${problem}. Allowed: git show/log/diff/blame/grep, grep/rg, cat/head/tail, sed -n, ls/find, wc.`];
   } else if (tool === 'Bash' && DEV_ROLES.has(agent)) { // тестувальники й дизайнер законно повторюють ті самі команди (eyes, design-shot)
     const cmd = String(input.tool_input?.command ?? '').trim().replace(/\s+/g, ' ');
     st.sinceEdit[cmd] = (st.sinceEdit[cmd] ?? 0) + 1;
@@ -2326,6 +2396,15 @@ function saveFullLog(root, name, body) {
 }
 
 /** Hook PostToolUse (Bash): довгий вивід тестів/збірок замінюємо скороченим, повний — у файл. */
+/** Рядок довший за це (мініфікований код, .map, base64) обрізаємо: агенту він нічого не дає, а токенів коштує тисячі. */
+const LONG_LINE = 400;
+
+/** Обрізає задовгі рядки, лишаючи початок і позначку, скільки символів прибрано. */
+function clipLongLines(text) {
+  return String(text ?? '').split('\n').map((l) => (l.length > LONG_LINE ? `${l.slice(0, LONG_LINE)} … [+${l.length - LONG_LINE} chars cut by team-kit]` : l)).join('\n');
+}
+
+/** Hook PostToolUse (Bash): задовгі рядки обрізає завжди, довгий вивід тестів/збірок скорочує до важливого; повний — у файл. */
 function cmdBashTrim() {
   /** JSON події від Claude Code. */
   let input = {};
@@ -2333,7 +2412,8 @@ function cmdBashTrim() {
   try {
     const cmd = String(input.tool_input?.command ?? '').trim();
     const res = input.tool_response;
-    if (!NOISY_CMD.test(cmd) || !res || typeof res !== 'object' || res.isImage) process.exit(0);
+    // вивід рушія (rules, services, current --json…) не чіпаємо ніколи
+    if (/pipeline\.mjs/.test(cmd) || !res || typeof res !== 'object' || res.isImage) process.exit(0);
     const root = findRoot(input.cwd || process.cwd());
     if (!root) process.exit(0);
     const ws = readJson(path.join(root, MANIFEST_REL), {});
@@ -2341,11 +2421,15 @@ function cmdBashTrim() {
     const limits = { ...TRIM, ...(typeof ws.pipeline?.trimOutput === 'object' ? ws.pipeline.trimOutput : {}) };
     const stdout = String(res.stdout ?? ''); const stderr = String(res.stderr ?? '');
     const big = (t) => t.split('\n').length >= limits.minLines || t.length >= limits.minChars;
-    if (!big(stdout) && !big(stderr)) process.exit(0);
+    /** Шумна команда з великим виводом — скорочуємо до важливого; інакше лише задовгі рядки. */
+    const shorten = NOISY_CMD.test(cmd) && (big(stdout) || big(stderr));
+    const outA = clipLongLines(stdout); const errA = clipLongLines(stderr);
+    if (!shorten && outA === stdout && errA === stderr) process.exit(0);
     const logRel = saveFullLog(root, `${input.agent_type || 'main'}-${cmd.split(/\s+/).slice(0, 3).join('-')}`, `$ ${cmd}\n\n--- stdout ---\n${stdout}\n--- stderr ---\n${stderr}\n`);
+    const fin = (t) => (shorten ? trimText(t, logRel, limits) : `${t}\n[long lines cut by team-kit; full output: ${logRel}]`);
     process.stdout.write(JSON.stringify({ hookSpecificOutput: {
       hookEventName: 'PostToolUse',
-      updatedToolOutput: { ...res, stdout: trimText(stdout, logRel, limits), stderr: trimText(stderr, logRel, limits) },
+      updatedToolOutput: { ...res, stdout: outA === stdout && !shorten ? stdout : fin(outA), stderr: errA === stderr && !shorten ? stderr : fin(errA) },
     } }));
   } catch { /* у разі збою Claude отримає вивід без змін */ }
   process.exit(0);
@@ -2902,7 +2986,7 @@ function cmdTemplate({ pos }) {
 
 const HELP = `Claude Team Kit — ${PL} <command>
 
-  rules                          print the orchestrator rules
+  rules [feature|resume|direct|pretest|all]   print the orchestrator rules (a profile prints only what that command needs; all = everything)
   conventions                    print coding conventions (comment language etc.) for agents
   detect [--json]                scan folders: services, types, repos/submodules, checks, ports, links between projects
   services [--type t] [--json]   list workspace services with their links (uses / used by)
@@ -2955,12 +3039,45 @@ const HELP = `Claude Team Kit — ${PL} <command>
   install-hook | uninstall-hook      used by install.sh / uninstall.sh
   install-memory | uninstall-memory  add/remove the language block in ~/.claude/CLAUDE.md`;
 
+/** Що пропускає кожен профіль правил (розділи «## …» і стадії «stage:N»); решта друкується. */
+const RULES_SKIP = {
+  feature: ['Direct commands', 'Switching AI'],
+  resume: ['Direct commands'],
+  direct: ['Links between projects', 'Switching AI', 'stage:1', 'stage:2', 'stage:6'],
+};
+/** Рядки розділу Host, потрібні лише Gemini/Codex: у Claude Code їх не друкуємо. */
+const NON_CLAUDE_HOST_LINES = [/^\s*- \*\*Gemini \/ Codex\*\*/, /^- \*\*No shell but an MCP tool/, /^- \*\*Shell discipline in Gemini/];
+
+/** Текст правил оркестратора для профілю: feature | resume | direct | pretest | all (повний, як раніше). */
+function rulesText(profile, host, lang) {
+  const full = fs.readFileSync(path.join(KIT_DIR, 'PIPELINE.md'), 'utf8').replaceAll('{{REPLY_LANGUAGE}}', `${lang.name} (${lang.native})`);
+  if (!profile || profile === 'all') return full;
+  if (!RULES_SKIP[profile] && profile !== 'pretest') die(`Unknown rules profile "${profile}": feature | resume | direct | pretest | all`);
+  /** Розділи файлу: перший — вступ, далі «## …». */
+  const sections = full.split(/\n(?=## )/);
+  const title = (sec) => sec.split('\n')[0].replace(/^## /, '');
+  /** Стадія → її частина розділу Stages. */
+  const stageParts = (sec) => sec.split(/\n(?=\*\*\d)/).map((part) => ({ part, key: /^\*\*(\d(\+\d)?)\./.exec(part)?.[1] ?? null }));
+  const forHost = (sec) => (host === 'claude' ? sec.split('\n').filter((l) => !NON_CLAUDE_HOST_LINES.some((re) => re.test(l))).join('\n') : sec);
+  if (profile === 'pretest') {
+    const hostSec = sections.find((sec) => title(sec).startsWith('Host'));
+    const stage3 = sections.flatMap(stageParts).find((x) => x.key === '3')?.part ?? ''; // стадії «**N.» можуть стояти в різних розділах
+    return `${forHost(hostSec)}\n\n## Stages (only the Pretester)\n${stage3}\n`;
+  }
+  const skip = RULES_SKIP[profile];
+  const out = sections.filter((sec) => !skip.some((n) => !n.startsWith('stage:') && title(sec).startsWith(n))).map((sec) => {
+    if (title(sec).startsWith('Host')) return forHost(sec);
+    return stageParts(sec).filter((x) => !x.key || !skip.includes(`stage:${x.key}`)).map((x) => x.part).join('\n');
+  });
+  return `${out.join('\n')}\n\n(Rules profile "${profile}": omitted ${skip.map((n) => n.replace('stage:', 'stage ')).join(', ')}${host === 'claude' ? ', Gemini/Codex-only lines' : ''}. Need one of them? \`${PL} rules all\`.)\n`;
+}
+
 const COMMANDS = {
-  rules: () => {
+  rules: ({ pos, flags }) => {
     const root = findRoot(process.cwd());
     const ws = root ? readJson(path.join(root, MANIFEST_REL), {}) : {};
     const lang = LANGUAGES[ws.conventions?.replyLanguage ?? 'uk'] ?? LANGUAGES.uk;
-    process.stdout.write(fs.readFileSync(path.join(KIT_DIR, 'PIPELINE.md'), 'utf8').replaceAll('{{REPLY_LANGUAGE}}', `${lang.name} (${lang.native})`));
+    process.stdout.write(rulesText(pos[0], detectHost(flags.host).host, lang));
   },
   detect: cmdDetect, conventions: cmdConventions, current: cmdCurrent, add: cmdAdd, stamp: cmdStamp, coverage: cmdCoverage,
   playbook: ({ pos }) => process.stdout.write(fs.readFileSync(path.join(KIT_DIR, pos[0] === 'design' ? 'DESIGN_PLAYBOOK.md' : 'QA_PLAYBOOK.md'), 'utf8')), comments: cmdComments, sim: cmdSim, screen: cmdScreen,

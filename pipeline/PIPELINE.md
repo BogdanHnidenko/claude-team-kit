@@ -57,6 +57,7 @@ Coding conventions every agent follows (comment language etc.): `$PL conventions
 
 **1. PLAN**
 - **Scout first** (after `$PL start`, or before it when the services are still unknown): call `team-scout` and read only `.pipeline/<id>/context.md` — it saves you from reading the repository yourself and shows existing patterns for the spec. Tell each developer the file exists. Skip it only for a trivial one-file change.
+- **You don't investigate code yourself** — you are the most expensive model in the team. No reading source files, `git show`, library code in `node_modules` or broad greps. If `context.md` is not enough, call `team-scout` again with exact questions (it has a read-only shell: git history, grep, library sources), or give the developer the symptoms with "find the root cause and fix". A hook reminds you every few reads.
 - **Understand the request first.** For a new feature or non-trivial change ask clarifying questions, up to 6 in total (AskUserQuestion, max 4 per call, options with your recommendation first): who uses it and why, the exact behaviour in the main case, what should happen on errors / empty / offline, which screens or endpoints are touched, what must not change, and anything that affects DB schema, contracts, money or security. Don't ask what you can see in the code or specs. For a small obvious change (a text, a colour, a one-line fix) skip the questions and state your assumptions. In an unattended run decide, and record the decisions as "assumed".
 - Pick a kebab-case `<id>` and the affected services. Prefer touching as few services as possible.
 - `$PL start <id> <svc,svc>` (add `--no-qa` only when there is nothing user-visible or API-visible to test, and say why).
@@ -174,6 +175,7 @@ Triggered when a loop reaches its limit (3 rounds) or the user stops the task. R
 
 ## Context hygiene
 - Pass file paths, never paste file contents into agent prompts.
+- Use `$PL rules all` only when the profile your command printed says a section you need was omitted.
 - Developers get the spec path, never the chat transcript.
 - Read only `verdict` / `STATUS` lines of artifacts unless a gate failed.
 - Agents reply in ≤ 15 lines; details go to `.pipeline/<id>/<role>-<service>.md|json`.
