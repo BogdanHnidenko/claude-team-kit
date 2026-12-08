@@ -1027,27 +1027,37 @@ function checkComments(root, ws, st, serviceNames) {
       if (!CODE_FILE.test(file) || SKIP_FILE.test(file) || !added.size) continue;
       const owner = ownerOf(ws, file);
       if (svcPaths && owner.service && !serviceNames.includes(owner.service) && owner.agent !== 'team-qa' && owner.agent !== 'team-qa-mobile') continue;
-      const abs = path.join(root, file);
-      if (!fs.existsSync(abs)) continue;
-      const lines = fs.readFileSync(abs, 'utf8').split('\n');
-      const vue = file.endsWith('.vue') ? vueScriptRanges(lines) : null;
-      let depth = 0; // rough brace depth, used for level "functions"
-      lines.forEach((raw, i) => {
-        const t = raw.trim();
-        const inScript = !vue || vue.some(([a, b]) => i > a && i < b);
-        if (inScript && added.has(i + 1)) {
-          const kind = DECLARATIONS.find(([, re]) => re.test(t))?.[0];
-          const relevant = kind && (level === 'all' || kind !== 'variable' || depth === 0 || IS_FUNCTION_VALUE.test(t));
-          if (relevant) {
-            const text = attachedComment(lines, i);
-            if (!text) violations.push({ file, line: i + 1, kind, problem: 'missing comment', code: t.slice(0, 90), service: owner.service, agent: owner.agent });
-            else if (!lang.re.test(text)) violations.push({ file, line: i + 1, kind, problem: `comment is not in ${lang.name}`, code: t.slice(0, 90), service: owner.service, agent: owner.agent });
-          }
-        }
-        if (inScript) depth += (raw.match(/\{/g) ?? []).length - (raw.match(/\}/g) ?? []).length;
-      });
+      violations.push(...commentViolationsInFile(root, ws, file, added));
     }
   }
+  return violations;
+}
+/** Порушення правила коментарів в одному файлі; added — номери нових рядків (null = перевірити весь файл). */
+function commentViolationsInFile(root, ws, file, added) {
+  const lang = commentLanguage(ws);
+  const level = ws.conventions?.comments?.level ?? 'all';
+  const owner = ownerOf(ws, file);
+  const abs = path.join(root, file);
+  /** Знайдені порушення. */
+  const violations = [];
+  if (!fs.existsSync(abs)) return violations;
+  const lines = fs.readFileSync(abs, 'utf8').split('\n');
+  const vue = file.endsWith('.vue') ? vueScriptRanges(lines) : null;
+  let depth = 0; // rough brace depth, used for level "functions"
+  lines.forEach((raw, i) => {
+    const t = raw.trim();
+    const inScript = !vue || vue.some(([a, b]) => i > a && i < b);
+    if (inScript && (added === null || added.has(i + 1))) {
+      const kind = DECLARATIONS.find(([, re]) => re.test(t))?.[0];
+      const relevant = kind && (level === 'all' || kind !== 'variable' || depth === 0 || IS_FUNCTION_VALUE.test(t));
+      if (relevant) {
+        const text = attachedComment(lines, i);
+        if (!text) violations.push({ file, line: i + 1, kind, problem: 'missing comment', code: t.slice(0, 90), service: owner.service, agent: owner.agent });
+        else if (!lang.re.test(text)) violations.push({ file, line: i + 1, kind, problem: `comment is not in ${lang.name}`, code: t.slice(0, 90), service: owner.service, agent: owner.agent });
+      }
+    }
+    if (inScript) depth += (raw.match(/\{/g) ?? []).length - (raw.match(/\}/g) ?? []).length;
+  });
   return violations;
 }
 function formatViolations(v) {
@@ -1869,31 +1879,335 @@ function cmdGuard() {
   process.exit(0);
 }
 
+// ------------------------------------- hooks: перевірки після правки (post-edit) і журнал витрат (usage)
+/** Файли, які форматуємо prettier після правки. */
+const FORMAT_FILE = /\.(ts|tsx|js|jsx|mjs|cjs|vue|css|scss|json)$/;
+/** Конфіги prettier: без жодного з них форматування не запускаємо, щоб не переписати стиль проєкту. */
+const PRETTIER_CONFIGS = ['.prettierrc', '.prettierrc.json', '.prettierrc.json5', '.prettierrc.js', '.prettierrc.cjs', '.prettierrc.mjs', '.prettierrc.ts', '.prettierrc.yaml', '.prettierrc.yml', '.prettierrc.toml', 'prettier.config.js', 'prettier.config.cjs', 'prettier.config.mjs', 'prettier.config.ts'];
+/** Конфіги eslint (flat і старі): без них eslint не запускаємо. */
+const ESLINT_CONFIGS = ['eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs', 'eslint.config.ts', 'eslint.config.mts', 'eslint.config.cts', '.eslintrc', '.eslintrc.js', '.eslintrc.cjs', '.eslintrc.json', '.eslintrc.yml', '.eslintrc.yaml'];
+/** Ролі-розробники: після їх запуску в Gemini/Codex проганяємо ті самі перевірки, що й hook post-edit у Claude. */
+const DEV_ROLES = new Set(['team-backend', 'team-frontend', 'team-mobile']);
+/** Скільки рядків проблем максимум повертаємо агенту за раз (решта — «ще N»), щоб не роздувати контекст. */
+const POST_EDIT_MAX_LINES = 10;
+
+/** Перетворює glob (**, *, ?) на RegExp для шляху відносно кореня workspace. */
+function globToRegExp(glob) {
+  /** Тіло регулярного виразу, яке збираємо посимвольно. */
+  let re = '';
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === '*' && glob[i + 1] === '*') { re += glob[i + 2] === '/' ? '(?:.*/)?' : '.*'; i += glob[i + 2] === '/' ? 2 : 1; }
+    else if (c === '*') re += '[^/]*';
+    else if (c === '?') re += '[^/]';
+    else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${re}$`);
+}
+
+/** Чи підпадає файл під виключення аудиту (lock-файли, dist, docs…) або conventions.comments.exclude. */
+function isExcludedFile(ws, rel) {
+  return [...AUDIT_EXCLUDES, ...(ws.conventions?.comments?.exclude ?? [])].some((g) => globToRegExp(g).test(rel));
+}
+
+/** Шукає вгору від dir (не вище stop) теку з одним із файлів names або з ключем pkgKey у package.json. */
+function findUp(dir, stop, names, pkgKey) {
+  /** Поточна тека пошуку. */
+  let d = dir;
+  for (;;) {
+    if (names.some((n) => fs.existsSync(path.join(d, n)))) return d;
+    if (pkgKey && readJson(path.join(d, 'package.json'), {})?.[pkgKey]) return d;
+    if (d === stop || path.dirname(d) === d) return null;
+    d = path.dirname(d);
+  }
+}
+
+/** Локальний бінарник node_modules/.bin/<name> вгору від dir до stop (глобальні не беремо: версія має бути проєктна). */
+function localBin(dir, stop, name) {
+  /** Поточна тека пошуку. */
+  let d = dir;
+  for (;;) {
+    const bin = path.join(d, 'node_modules', '.bin', process.platform === 'win32' ? `${name}.cmd` : name);
+    if (fs.existsSync(bin)) return bin;
+    if (d === stop || path.dirname(d) === d) return null;
+    d = path.dirname(d);
+  }
+}
+
+/** Номери доданих/змінених рядків файлу відносно HEAD; null = файл новий або не в git (перевіряємо весь). */
+function addedLinesOfFile(abs) {
+  const dir = path.dirname(abs);
+  const top = spawnSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' });
+  if (top.status !== 0) return null;
+  /** Корінь git-репозиторію, якому належить файл. */
+  const repo = top.stdout.trim();
+  const relToRepo = posix(path.relative(repo, abs));
+  if (spawnSync('git', ['-C', repo, 'ls-files', '--error-unmatch', relToRepo], { encoding: 'utf8' }).status !== 0) return null;
+  const diff = spawnSync('git', ['-C', repo, 'diff', '-U0', '--no-color', 'HEAD', '--', relToRepo], { encoding: 'utf8', maxBuffer: 1 << 26 });
+  return addedLines(diff.stdout ?? '').get(relToRepo) ?? new Set();
+}
+
+/** Усі перевірки одного файлу після правки: prettier --write, eslint --fix, коментарі. Повертає { problems, fixed }. */
+function postEditChecks(root, ws, rel) {
+  /** Що вмикати: workspace.json → pipeline.postEdit (false — усе вимкнено). */
+  const cfg = ws.pipeline?.postEdit === false ? null : { format: true, lint: true, comments: true, ...(ws.pipeline?.postEdit ?? {}) };
+  /** Знайдені проблеми (рядки для агента) і що виправлено автоматично. */
+  const problems = []; const fixed = [];
+  if (!cfg || isExcludedFile(ws, rel)) return { problems, fixed };
+  const abs = path.join(root, rel);
+  if (!fs.existsSync(abs)) return { problems, fixed };
+  const svc = ws.services.find((s) => s.name === ownerOf(ws, rel).service);
+  /** Тека сервісу: звідти запускаємо інструменти, вище неї (крім кореня) не шукаємо. */
+  const svcDir = svc ? path.resolve(root, svc.path) : root;
+  const dir = path.dirname(abs);
+  if (cfg.format && FORMAT_FILE.test(rel) && findUp(dir, root, PRETTIER_CONFIGS, 'prettier')) {
+    const bin = localBin(dir, root, 'prettier');
+    if (bin) {
+      const before = fs.readFileSync(abs, 'utf8');
+      const r = spawnSync(bin, ['--write', '--log-level', 'warn', abs], { cwd: svcDir, encoding: 'utf8', timeout: 20000 });
+      if (r.status === 0 && fs.readFileSync(abs, 'utf8') !== before) fixed.push('prettier');
+      else if (r.status !== 0 && /SyntaxError|\[error\]/.test(`${r.stderr}`)) problems.push(`prettier: ${String(r.stderr).trim().split('\n').slice(0, 2).join(' ')}`);
+    }
+  }
+  if (cfg.lint && CODE_FILE.test(rel) && findUp(dir, root, ESLINT_CONFIGS, 'eslintConfig')) {
+    const bin = localBin(dir, root, 'eslint');
+    if (bin) {
+      /** eslint 9 знає --no-warn-ignored; eslint 8 на нього падає — тоді повторюємо без нього. */
+      const lint = (extra) => spawnSync(bin, ['--fix', '--quiet', '--format', 'unix', ...extra, abs], { cwd: svcDir, encoding: 'utf8', timeout: 45000, maxBuffer: 1 << 24 });
+      let r = lint(['--no-warn-ignored']);
+      if (r.status === 2 && /no-warn-ignored/.test(`${r.stderr}${r.stdout}`)) r = lint([]);
+      if (r.status === 1) problems.push(...String(r.stdout).split('\n').filter((l) => /:\d+:\d+:/.test(l)).map((l) => `eslint ${posix(l).replace(`${posix(root)}/`, '')}`));
+    }
+  }
+  if (cfg.comments && commentsEnforced(ws) && CODE_FILE.test(rel) && !SKIP_FILE.test(rel)) {
+    const added = addedLinesOfFile(abs);
+    if (added === null || added.size) problems.push(...commentViolationsInFile(root, ws, rel, added).map((v) => `comments ${v.file}:${v.line} [${v.kind}] ${v.problem} → ${v.code}`));
+  }
+  return { problems, fixed };
+}
+
+/** Короткий текст проблем для агента: не більше POST_EDIT_MAX_LINES рядків. */
+function problemsText(problems) {
+  const head = problems.slice(0, POST_EDIT_MAX_LINES);
+  return [...head, ...(problems.length > head.length ? [`… and ${problems.length - head.length} more (fix these first, they will show again)`] : [])].join('\n');
+}
+
+/** Hook PostToolUse (Edit|Write|MultiEdit): перевіряє щойно змінений файл і повертає агенту лише проблеми. */
+function cmdPostEdit() {
+  /** JSON події від Claude Code. */
+  let input = {};
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
+  const file = input.tool_input?.file_path;
+  if (!file) process.exit(0);
+  const abs = path.resolve(input.cwd || process.cwd(), file);
+  const root = findRoot(path.dirname(abs));
+  if (!root) process.exit(0); // лише всередині team-workspace
+  const rel = cleanPath(path.relative(root, abs));
+  const ws = readJson(path.join(root, MANIFEST_REL), null);
+  if (!ws?.services) process.exit(0);
+  /** Результат перевірок; будь-яка внутрішня помилка не повинна заважати агенту. */
+  let res = { problems: [], fixed: [] };
+  try { res = postEditChecks(root, ws, rel); } catch { process.exit(0); }
+  if (!res.problems.length) process.exit(0);
+  process.stdout.write(JSON.stringify({
+    decision: 'block',
+    reason: `Post-edit checks for ${rel}${res.fixed.length ? ` (auto-fixed: ${res.fixed.join(', ')})` : ''} — fix now, before you report:\n${problemsText(res.problems)}`,
+  }));
+  process.exit(0);
+}
+
+/** Змінені й нові файли робочої копії в теці сервісу (для перевірок після ролі в Gemini/Codex). */
+function changedFilesIn(root, svcPath) {
+  const dir = path.resolve(root, svcPath);
+  const top = spawnSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' });
+  if (top.status !== 0) return [];
+  const repo = top.stdout.trim();
+  const st = spawnSync('git', ['-C', repo, 'status', '--porcelain', '-uall', '--', dir], { encoding: 'utf8', maxBuffer: 1 << 24 });
+  return String(st.stdout).split('\n').filter((l) => l && !l.startsWith(' D') && !l.startsWith('D '))
+    .map((l) => l.slice(3).replace(/^.* -> /, '').replace(/^"|"$/g, ''))
+    .map((f) => cleanPath(path.relative(root, path.join(repo, f))))
+    .filter((f) => !/(^|\/)node_modules\//.test(f));
+}
+
+/** pl check-files <file..> | --service <name>: ті самі перевірки, що й hook post-edit (для Gemini/Codex і вручну). Exit 1 — є проблеми. */
+function cmdCheckFiles({ pos, flags }) {
+  const { root, ws } = loadWorkspace();
+  /** Файли для перевірки: передані явно або всі змінені в сервісі. */
+  const files = flags.service ? changedFilesIn(root, getService(ws, flags.service).path) : pos.map((f) => cleanPath(path.relative(root, path.resolve(f))));
+  if (!files.length) return log('✔ check-files: nothing changed');
+  /** Усі проблеми з усіх файлів. */
+  const all = [];
+  for (const rel of files) all.push(...postEditChecks(root, ws, rel).problems);
+  if (!all.length) return log(`✔ check-files: ${files.length} file(s) clean`);
+  log(problemsText(all));
+  process.exit(1);
+}
+
+/** Сумарні витрати з транскрипту JSONL: токени за унікальними відповідями моделі, виклики інструментів, проміжок часу. */
+function transcriptUsage(file, skipSidechain) {
+  /** Відповіді моделі за id (одне повідомлення може бути записане кількома рядками — беремо останній usage). */
+  const msgs = new Map();
+  /** Унікальні виклики інструментів. */
+  const tools = new Set();
+  /** Час першого й останнього запису (мс). */
+  let first = null; let last = null;
+  let text = '';
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return null; }
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    if (skipSidechain && e.isSidechain) continue;
+    const ts = Date.parse(e.timestamp ?? '');
+    if (!Number.isNaN(ts)) { first ??= ts; last = ts; }
+    const m = e.message;
+    if (e.type !== 'assistant' || !m) continue;
+    if (m.usage) msgs.set(m.id ?? e.uuid, { usage: m.usage, model: m.model });
+    for (const c of Array.isArray(m.content) ? m.content : []) if (c?.type === 'tool_use') tools.add(c.id ?? `${tools.size}`);
+  }
+  /** Підсумок по всіх відповідях. */
+  const sum = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: msgs.size, tools: tools.size, ms: first && last ? last - first : 0, model: null };
+  /** Скільки відповідей дала кожна модель (у підсумок — найчастіша). */
+  const models = {};
+  for (const { usage: u, model } of msgs.values()) {
+    sum.input += u.input_tokens ?? 0; sum.output += u.output_tokens ?? 0;
+    sum.cacheRead += u.cache_read_input_tokens ?? 0; sum.cacheWrite += u.cache_creation_input_tokens ?? 0;
+    if (model) models[model] = (models[model] ?? 0) + 1;
+  }
+  sum.model = Object.entries(models).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+  return sum;
+}
+
+/** Числові поля журналу витрат. */
+const USAGE_FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'tools', 'ms'];
+
+/** Задача, до якої записуємо витрати: відкрита, інакше остання змінена, інакше adhoc. */
+function usageTaskId(root) {
+  const tasks = readJson(tasksPath(root), { tasks: [] }).tasks ?? [];
+  const sorted = [...tasks].sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')));
+  return (sorted.find((t) => t.status === 'IN_PROGRESS' || t.status === 'BLOCKED') ?? sorted[0])?.id ?? 'adhoc';
+}
+
+/** Додає рядок у .pipeline/<id>/events.jsonl. */
+function appendUsageEvent(root, id, event) {
+  const file = path.join(taskDir(root, id), 'events.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, `${JSON.stringify({ ts: now(), task: id, ...event })}\n`);
+}
+
+/** Hook SubagentStop / Stop: дописує в журнал приріст витрат агента (або оркестратора) з останнього запису. */
+function cmdUsageHook() {
+  /** JSON події від Claude Code. */
+  let input = {};
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
+  try {
+    const root = findRoot(input.cwd || process.cwd());
+    if (!root) process.exit(0);
+    const sub = input.hook_event_name === 'SubagentStop';
+    /** Транскрипт: свій у субагента, головний — в оркестратора (без вкладених гілок). */
+    const file = sub ? input.agent_transcript_path : input.transcript_path;
+    if (!file) process.exit(0);
+    const totals = transcriptUsage(file.replace(/^~(?=\/)/, os.homedir()), !sub);
+    if (!totals) process.exit(0);
+    /** Ключ лічильника: агент або сесія; зберігаємо останні підсумки, щоб писати лише приріст. */
+    const key = sub ? `agent:${input.agent_id}` : `main:${input.session_id}`;
+    const cursorFile = path.join(root, '.pipeline', '.usage-cursor.json');
+    const cursor = readJson(cursorFile, {});
+    const prev = cursor[key] ?? {};
+    const delta = Object.fromEntries(USAGE_FIELDS.map((f) => [f, Math.max(0, (totals[f] ?? 0) - (prev[f] ?? 0))]));
+    cursor[key] = { ...Object.fromEntries(USAGE_FIELDS.map((f) => [f, totals[f]])), at: now() };
+    for (const [k, v] of Object.entries(cursor)) if (Date.now() - Date.parse(v.at ?? 0) > 14 * 864e5) delete cursor[k]; // старі ключі прибираємо
+    writeJson(cursorFile, cursor);
+    if (!delta.input && !delta.output && !delta.cacheRead && !delta.cacheWrite) process.exit(0);
+    appendUsageEvent(root, usageTaskId(root), {
+      agent: sub ? (input.agent_type || 'subagent') : 'orchestrator', host: 'claude', model: totals.model,
+      ...delta, ms: sub ? delta.ms : undefined, // час оркестратора включає паузи людини — не рахуємо
+    });
+  } catch { /* журнал не критичний */ }
+  process.exit(0);
+}
+
+/** Токени Codex з логу `codex exec` (рядок «tokens used …»), якщо він є; інакше null. */
+function codexTokens(raw) {
+  const m = /tokens used[:\s]*([\d,\s]+)/i.exec(String(raw ?? ''));
+  return m ? Number(m[1].replace(/[,\s]/g, '')) || null : null;
+}
+
+/** Вага токенів для частки витрат: читання з кешу ~10× дешевше за звичайний вхід, запис у кеш ~1.25×. */
+const usageWeight = (e) => (e.input ?? 0) + (e.cacheWrite ?? 0) * 1.25 + (e.cacheRead ?? 0) * 0.1 + (e.output ?? 0) * 5 + (e.totalTokens ?? 0);
+
+/** Скорочує число: 1234567 → 1.2M. */
+const short = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n ?? 0));
+
+/** pl stats [<id>|--all] [--json]: витрати по ролях із журналу events.jsonl. */
+function cmdStats({ pos, flags }) {
+  const { root } = loadWorkspace();
+  /** Задачі, які показуємо. */
+  const ids = flags.all ? fs.readdirSync(path.join(root, '.pipeline')).filter((d) => fs.existsSync(path.join(taskDir(root, d), 'events.jsonl'))) : [pos[0] ?? usageTaskId(root)];
+  /** Усі події вибраних задач. */
+  const events = ids.flatMap((id) => {
+    const f = path.join(taskDir(root, id), 'events.jsonl');
+    return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean) : [];
+  });
+  if (!events.length) return log(`No usage yet for ${ids.join(', ')} (the journal fills while agents work; Claude Code hooks: re-run install.sh).`);
+  /** Підсумки по агентах (агент + хост). */
+  const by = new Map();
+  for (const e of events) {
+    const k = `${e.agent}${e.host && e.host !== 'claude' ? ` (${e.host})` : ''}`;
+    const a = by.get(k) ?? { agent: k, runs: 0, models: new Set(), input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, tools: 0, ms: 0, failed: 0 };
+    a.runs++; if (e.model) a.models.add(String(e.model).replace(/^claude-/, ''));
+    for (const f of ['input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens', 'tools', 'ms']) a[f] += e[f] ?? 0;
+    if (e.ok === false) a.failed++;
+    by.set(k, a);
+  }
+  const rows = [...by.values()].sort((a, b) => usageWeight(b) - usageWeight(a));
+  const total = rows.reduce((s, a) => s + usageWeight(a), 0) || 1;
+  if (flags.json) return log(JSON.stringify(rows.map((a) => ({ ...a, models: [...a.models], share: usageWeight(a) / total })), null, 2));
+  log(`Task: ${ids.join(', ')}`);
+  table(['agent', 'runs', 'model', 'tools', 'min', 'input', 'cache r', 'cache w', 'output', 'other', 'share'], rows.map((a) => [
+    a.agent, `${a.runs}${a.failed ? ` (${a.failed} failed)` : ''}`, [...a.models].join(',') || '-', a.tools || '-', a.ms ? (a.ms / 60000).toFixed(1) : '-',
+    short(a.input), short(a.cacheRead), short(a.cacheWrite), short(a.output), a.totalTokens ? short(a.totalTokens) : '-', `${Math.round((usageWeight(a) / total) * 100)}%`,
+  ]));
+  log('share = weighted tokens (cache read ×0.1, cache write ×1.25, output ×5; model price not included); "other" = Codex total tokens. Gemini runs are logged without tokens.');
+}
+
 // ------------------------------------------------------ install / setup
+/** Hooks набору в ~/.claude/settings.json (лише Claude Code): подія, фільтр, підкоманда pipeline.mjs. */
+const KIT_HOOKS = [
+  { event: 'PreToolUse', matcher: 'Bash', arg: 'guard' },
+  { event: 'PostToolUse', matcher: 'Edit|Write|MultiEdit', arg: 'post-edit', timeout: 90 },
+  { event: 'SubagentStop', arg: 'usage-hook', async: true, timeout: 30 },
+  { event: 'Stop', arg: 'usage-hook', async: true, timeout: 30 },
+];
+/** Чи цей запис settings.hooks — наш hook з підкомандою arg. */
+const isKitHook = (entry, arg) => { const j = JSON.stringify(entry); return j.includes('pipeline.mjs') && j.includes(`\\" ${arg}`); };
 function cmdInstallHook({ pos }) {
   const [file, mjs] = pos;
   if (!file || !mjs) die('Usage: install-hook <settings.json> <path/to/pipeline.mjs>');
   const settings = readJson(file, {});
   if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak.${Date.now()}`);
   settings.hooks ??= {};
-  settings.hooks.PreToolUse = (settings.hooks.PreToolUse ?? []).filter((e) => !JSON.stringify(e).includes('pipeline.mjs') || !JSON.stringify(e).includes(' guard'));
-  settings.hooks.PreToolUse.push({ matcher: 'Bash', hooks: [{ type: 'command', command: `node "${posix(mjs)}" guard` }] });
+  for (const h of KIT_HOOKS) { // старий запис цього hook прибираємо, новий додаємо — повторна установка безпечна
+    settings.hooks[h.event] = (settings.hooks[h.event] ?? []).filter((e) => !isKitHook(e, h.arg));
+    const cmd = { type: 'command', command: `node "${posix(mjs)}" ${h.arg}`, ...(h.async ? { async: true } : {}), ...(h.timeout ? { timeout: h.timeout } : {}) };
+    settings.hooks[h.event].push({ ...(h.matcher ? { matcher: h.matcher } : {}), hooks: [cmd] });
+  }
   settings.permissions ??= {};
   settings.permissions.allow ??= [];
   for (const a of SAFE_ALLOW) if (!settings.permissions.allow.includes(a)) settings.permissions.allow.push(a);
   writeJson(file, settings);
-  log(`✔ guard hook + safe permissions added to ${file}`);
+  log(`✔ hooks (${KIT_HOOKS.map((h) => `${h.event}:${h.arg}`).join(', ')}) + safe permissions added to ${file}`);
 }
 function cmdUninstallHook({ pos }) {
   const file = pos[0] ?? die('Usage: uninstall-hook <settings.json>');
   if (!fs.existsSync(file)) return;
   const settings = readJson(file, {});
   fs.copyFileSync(file, `${file}.bak.${Date.now()}`);
-  if (settings.hooks?.PreToolUse) {
-    settings.hooks.PreToolUse = settings.hooks.PreToolUse.filter((e) => !(JSON.stringify(e).includes('pipeline.mjs') && JSON.stringify(e).includes(' guard')));
-    if (!settings.hooks.PreToolUse.length) delete settings.hooks.PreToolUse;
-    if (!Object.keys(settings.hooks).length) delete settings.hooks;
+  for (const h of KIT_HOOKS) {
+    if (!settings.hooks?.[h.event]) continue;
+    settings.hooks[h.event] = settings.hooks[h.event].filter((e) => !isKitHook(e, h.arg));
+    if (!settings.hooks[h.event].length) delete settings.hooks[h.event];
   }
+  if (settings.hooks && !Object.keys(settings.hooks).length) delete settings.hooks;
   if (settings.permissions?.allow) settings.permissions.allow = settings.permissions.allow.filter((a) => !SAFE_ALLOW.includes(a));
   writeJson(file, settings);
   log(`✔ removed team-kit hook and permissions from ${file}`);
@@ -1966,7 +2280,7 @@ function cmdDoctor() {
   ok(gitOut(process.cwd(), ['--version']));
   const home = path.join(os.homedir(), '.claude');
   const settings = readJson(path.join(home, 'settings.json'), {});
-  JSON.stringify(settings.hooks ?? {}).includes('pipeline.mjs') ? ok('guard hook installed') : warn('guard hook not found in ~/.claude/settings.json — re-run install.sh');
+  for (const h of KIT_HOOKS) (settings.hooks?.[h.event] ?? []).some((e) => isKitHook(e, h.arg)) ? ok(`hook ${h.event}: ${h.arg}`) : warn(`hook ${h.event}: ${h.arg} not found in ~/.claude/settings.json — re-run install.sh`);
   const here = detectHost();
   ok(`host: ${here.host ?? 'unknown (поза CLI це нормально)'}`);
   // залишки DeepSeek/Kimi (раніше `pl provider`): ANTHROPIC_BASE_URL у налаштуваннях тихо перенаправляє запити не в Anthropic
@@ -2176,7 +2490,13 @@ async function cmdRun({ pos, flags }) {
     return;
   }
   write({ state: 'running', pid: process.pid });
+  const t0 = Date.now();
   const r = runRole({ root, ws, id, agent, host, prompt, model, timeoutSec });
+  // журнал витрат (як hooks у Claude): час, успіх, токени Codex, якщо CLI їх надрукував
+  try {
+    const raw = r.logFile && fs.existsSync(r.logFile) ? fs.readFileSync(r.logFile, 'utf8') : '';
+    appendUsageEvent(root, id, { agent, host, model, ms: Date.now() - t0, ok: r.ok, ...(r.ok ? {} : { reason: r.reason }), ...(host === 'codex' && codexTokens(raw) ? { totalTokens: codexTokens(raw) } : {}) });
+  } catch { /* журнал не критичний */ }
   if (!r.ok) {
     write({ state: 'failed', exit: 6, reason: r.reason, finishedAt: now() });
     console.log(`RUN_FAILED: ${r.reason}${r.detail ? ` — ${r.detail}` : ''}\nLog: ${path.relative(root, r.logFile)}`);
@@ -2184,6 +2504,12 @@ async function cmdRun({ pos, flags }) {
   }
   write({ state: 'done', exit: 0, finishedAt: now() });
   log(`RUN_DONE ${agent} (хост ${host}, модель ${model ?? 'за замовчуванням CLI'})\n${r.text.split('\n').slice(0, 40).join('\n')}`);
+  // аналог hook post-edit для Gemini/Codex: перевіряємо змінені файли сервісу розробника одразу після його запуску
+  const svcName = DEV_ROLES.has(agent) ? /Service:\s*([\w.-]+)/.exec(prompt)?.[1] : null;
+  if (svcName && ws.services.some((s) => s.name === svcName)) {
+    const problems = changedFilesIn(root, getService(ws, svcName).path).flatMap((rel) => { try { return postEditChecks(root, ws, rel).problems; } catch { return []; } });
+    if (problems.length) log(`POST_CHECKS_FAILED (${svcName}): call ${agent} again with these lines before the review:\n${problemsText(problems)}`);
+  }
 }
 
 /** pl run-wait <agent> [<task-id>] [--max сек]: чекає завершення фонової ролі. Код виходу: 0 готово, 6 збій, 10 ще працює (виклич ще раз). */
@@ -2386,7 +2712,10 @@ const HELP = `Claude Team Kit — ${PL} <command>
   scaffold | doctor              set up / check the workspace
   template <workspace|spec|playwright|layout|mobile-flow|testing-guide>
   remote [--name N] [--allow-sleep] [claude remote-control flags]   a Claude Code session you drive from the phone (macOS: keeps the Mac awake)
+  stats [<id>|--all] [--json]    token usage per agent from .pipeline/<id>/events.jsonl (who costs the most)
+  check-files <file..> | --service s   prettier/eslint --fix + comment check on files (the same as the post-edit hook)
   guard                          PreToolUse hook (reads JSON on stdin)
+  post-edit | usage-hook         PostToolUse / SubagentStop+Stop hooks (Claude Code; read JSON on stdin)
   install-hook | uninstall-hook      used by install.sh / uninstall.sh
   install-memory | uninstall-memory  add/remove the language block in ~/.claude/CLAUDE.md`;
 
@@ -2403,6 +2732,7 @@ const COMMANDS = {
   commit: cmdCommit, rollback: cmdRollback, deploy: cmdDeploy, status: cmdStatus, scaffold: cmdScaffold,
   review: cmdReview, waive: cmdWaive, eyes: cmdEyes, mail: cmdMail, compare: cmdCompare, 'design-shot': cmdDesignShot, model: cmdModel, 'resume-info': cmdResumeInfo, duo: cmdDuo, who: cmdWho, run: cmdRun, 'run-wait': cmdRunWait, pretest: cmdPretest, adapt: cmdAdapt, setup: cmdSetup, doctor: cmdDoctor, template: cmdTemplate, guard: cmdGuard,
   'install-hook': cmdInstallHook, 'uninstall-hook': cmdUninstallHook,
+  'post-edit': cmdPostEdit, 'usage-hook': cmdUsageHook, 'check-files': cmdCheckFiles, stats: cmdStats,
   // сесія для керування з телефона (Remote Control); інтерактивний термінал зберігаємо
   remote: () => process.exit(spawnSync(process.execPath, [path.join(KIT_DIR, 'remote.mjs'), ...process.argv.slice(3)], { stdio: 'inherit' }).status ?? 1),
   'install-memory': cmdInstallMemory, 'uninstall-memory': cmdUninstallMemory,
