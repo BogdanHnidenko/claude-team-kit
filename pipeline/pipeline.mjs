@@ -2294,12 +2294,109 @@ function changedFilesAll(root, ws) {
   return seen;
 }
 
+// --------------------------------- hooks: обрізання шумного виводу, стан задачі на старті сесії
+/** «Шумні» команди: тести, збірки, встановлення пакетів. Лише їхній вивід скорочуємо (cat, git diff, pl rules — ніколи). */
+const NOISY_CMD = /^(\S+=\S+\s+)*(npm|pnpm|yarn|bun|npx|pnpx|bunx|jest|vitest|tsc|eslint|playwright|pod|xcodebuild|xcrun|gradle|\.\/gradlew|gradlew|expo|eas|docker|docker-compose|pip3?|poetry|cargo|go|make|mvn|composer|dotnet|flutter)\b/;
+/** Рядки, які завжди лишаємо: помилки, падіння тестів, підсумки. */
+const IMPORTANT_LINE = /(error|fail|failed|failing|✖|✗|×|panic|exception|cannot|could not|not found|missing|denied|ERR!|FAIL\b|Tests?:|Test Suites:|passed|\d+ (problems?|errors?|warnings?))/i;
+/** Скільки рядків лишаємо: початок, кінець, важливі з середини; і з якого розміру взагалі скорочуємо. */
+const TRIM = { head: 15, tail: 40, important: 60, minLines: 150, minChars: 12000 };
+
+/** Скорочує довгий текст: початок + важливі рядки з середини + кінець, з позначкою, скільки пропущено. */
+function trimText(text, logRel, limits = TRIM) {
+  const lines = String(text ?? '').split('\n');
+  if (lines.length < limits.minLines && String(text ?? '').length < limits.minChars) return text;
+  const head = lines.slice(0, limits.head);
+  const tail = lines.slice(-limits.tail);
+  const middle = lines.slice(limits.head, lines.length - limits.tail);
+  /** Важливі рядки з середини (не більше limits.important). */
+  const important = middle.filter((l) => IMPORTANT_LINE.test(l)).slice(0, limits.important);
+  const skipped = middle.length - important.length;
+  return [...head, `… [${skipped} lines omitted by team-kit; full output: ${logRel}] …`, ...important, ...(important.length ? ['…'] : []), ...tail].join('\n');
+}
+
+/** Зберігає повний вивід у .pipeline/logs/ і повертає відносний шлях (старші за 3 дні логи прибирає). */
+function saveFullLog(root, name, body) {
+  const dir = path.join(root, '.pipeline', 'logs');
+  fs.mkdirSync(dir, { recursive: true });
+  try { for (const f of fs.readdirSync(dir)) { const p = path.join(dir, f); if (Date.now() - fs.statSync(p).mtimeMs > 3 * 864e5) fs.rmSync(p, { force: true }); } } catch { /* не критично */ }
+  const file = path.join(dir, `${new Date().toISOString().replace(/[:.]/g, '-')}-${name.replace(/[^\w.-]/g, '_')}.log`);
+  fs.writeFileSync(file, body);
+  return cleanPath(path.relative(root, file));
+}
+
+/** Hook PostToolUse (Bash): довгий вивід тестів/збірок замінюємо скороченим, повний — у файл. */
+function cmdBashTrim() {
+  /** JSON події від Claude Code. */
+  let input = {};
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
+  try {
+    const cmd = String(input.tool_input?.command ?? '').trim();
+    const res = input.tool_response;
+    if (!NOISY_CMD.test(cmd) || !res || typeof res !== 'object' || res.isImage) process.exit(0);
+    const root = findRoot(input.cwd || process.cwd());
+    if (!root) process.exit(0);
+    const ws = readJson(path.join(root, MANIFEST_REL), {});
+    if (ws.pipeline?.trimOutput === false) process.exit(0);
+    const limits = { ...TRIM, ...(typeof ws.pipeline?.trimOutput === 'object' ? ws.pipeline.trimOutput : {}) };
+    const stdout = String(res.stdout ?? ''); const stderr = String(res.stderr ?? '');
+    const big = (t) => t.split('\n').length >= limits.minLines || t.length >= limits.minChars;
+    if (!big(stdout) && !big(stderr)) process.exit(0);
+    const logRel = saveFullLog(root, `${input.agent_type || 'main'}-${cmd.split(/\s+/).slice(0, 3).join('-')}`, `$ ${cmd}\n\n--- stdout ---\n${stdout}\n--- stderr ---\n${stderr}\n`);
+    process.stdout.write(JSON.stringify({ hookSpecificOutput: {
+      hookEventName: 'PostToolUse',
+      updatedToolOutput: { ...res, stdout: trimText(stdout, logRel, limits), stderr: trimText(stderr, logRel, limits) },
+    } }));
+  } catch { /* у разі збою Claude отримає вивід без змін */ }
+  process.exit(0);
+}
+
+/** pl quiet <команда…>: запускає команду, друкує скорочений вивід, повний — у .pipeline/logs/; код виходу той самий (для Gemini/Codex і вручну). */
+function cmdQuiet() {
+  const argv = process.argv.slice(3).filter((a, i) => !(i === 0 && a === '--'));
+  if (!argv.length) die('Usage: quiet <command…>   (runs it, prints only the important part, saves the full log)');
+  const root = findRoot(process.cwd()) ?? process.cwd();
+  const cmd = argv.join(' ');
+  const r = spawnSync(cmd, { shell: true, encoding: 'utf8', maxBuffer: 1 << 28 });
+  const out = `${r.stdout ?? ''}${r.stderr ? `\n${r.stderr}` : ''}`;
+  const logRel = saveFullLog(root, `quiet-${argv.slice(0, 3).join('-')}`, `$ ${cmd}\n\n${out}`);
+  process.stdout.write(`${trimText(out, logRel)}\n`);
+  if (r.error) die(r.error.message);
+  process.exit(r.status ?? 1);
+}
+
+/** Hook SessionStart: короткий стан поточної задачі в контекст — без зайвих викликів current/resume-info. */
+function cmdSessionContext() {
+  /** JSON події від Claude Code. */
+  let input = {};
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
+  try {
+    const root = findRoot(input.cwd || process.cwd());
+    if (!root) process.exit(0);
+    const tasks = readJson(tasksPath(root), { tasks: [] }).tasks ?? [];
+    const open = tasks.filter((t) => t.status === 'IN_PROGRESS' || t.status === 'BLOCKED').sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')));
+    /** Рядки контексту: коротко, бо вони йдуть у кожну сесію цього workspace. */
+    const lines = [`Team Kit workspace: ${path.basename(root)}. Engine: ${PL} (run \`who\` and \`rules\` as the commands say).`];
+    if (!open.length) lines.push('No open pipeline task.');
+    for (const t of open.slice(0, 3)) {
+      const gates = ['review.json', 'qa.json', 'verify.json'].map((f) => `${f.replace('.json', '')}=${verdictOf(root, t.id, f) ?? '-'}`).join(' ');
+      lines.push(`Open task ${t.id}: stage ${t.stage} ${t.status}${t.complexity ? `, complexity ${t.complexity}` : ''}${t.depth ? `, QA depth ${t.depth}` : ''}; services ${(t.services ?? []).join(',') || '-'}; ${gates}${t.note ? `; note: ${t.note}` : ''}. Spec: docs/specs/${t.id}.md`);
+    }
+    if (open.length > 3) lines.push(`(+${open.length - 3} more open: ${PL} status)`);
+    if (input.source === 'compact' && open.length) lines.push('Context was compacted: re-read only .pipeline/<id>/context.md and the spec when you need them, not the whole repo.');
+    process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: lines.join('\n') } }));
+  } catch { /* без контексту — теж нормально */ }
+  process.exit(0);
+}
+
 // ------------------------------------------------------ install / setup
 /** Hooks набору в ~/.claude/settings.json (лише Claude Code): подія, фільтр, підкоманда pipeline.mjs. */
 const KIT_HOOKS = [
   { event: 'PreToolUse', matcher: 'Bash', arg: 'guard' },
   { event: 'PreToolUse', arg: 'agent-guard', timeout: 15 },
   { event: 'PostToolUse', matcher: 'Edit|Write|MultiEdit', arg: 'post-edit', timeout: 90 },
+  { event: 'PostToolUse', matcher: 'Bash', arg: 'bash-trim', timeout: 30 },
+  { event: 'SessionStart', arg: 'session-context', timeout: 15 },
   { event: 'SubagentStop', matcher: '^team-', arg: 'reply-check', timeout: 15 },
   { event: 'SubagentStop', arg: 'usage-hook', async: true, timeout: 30 },
   { event: 'Stop', arg: 'usage-hook', async: true, timeout: 30 },
@@ -2558,6 +2655,7 @@ function runRole({ root, ws, id, agent, host, prompt, model, timeoutSec, inline 
     ...(isQa ? [`- You have no browser tools of your own: use ONLY \`${PL} eyes …\`, \`mail …\` and \`compare …\` to see and use the app. Evidence must be files made by these commands. The time limit is enforced by them.`] : []),
     ...(READ_ONLY_ROLES.has(agent) ? ['- NEVER change application code: follow the WRITE limits in your instructions.'] : []),
     '- Do NOT run the `stamp` command and do not commit: the orchestrator does both after you finish.',
+    `- Long noisy commands (tests, builds, installs): run them as \`${PL} quiet <command>\` — it prints only the important part and saves the full log under .pipeline/logs/.`,
     '- Your final message must be the short reply described at the end of the instructions.',
     '',
     '---',
@@ -2851,6 +2949,8 @@ const HELP = `Claude Team Kit — ${PL} <command>
   check-files <file..> | --service s   prettier/eslint --fix + comment check on files (the same as the post-edit hook)
   guard                          PreToolUse hook (reads JSON on stdin)
   post-edit | usage-hook         PostToolUse / SubagentStop+Stop hooks (Claude Code; read JSON on stdin)
+  quiet <command…>               run a noisy command (tests, build, install): print only the important part, full log in .pipeline/logs/
+  bash-trim | session-context    PostToolUse(Bash) / SessionStart hooks: shorten long test/build output, inject the open task's state
   agent-guard | reply-check      PreToolUse / SubagentStop hooks for team-* roles: write scope, tool-call limit, repeated commands, reply format
   install-hook | uninstall-hook      used by install.sh / uninstall.sh
   install-memory | uninstall-memory  add/remove the language block in ~/.claude/CLAUDE.md`;
@@ -2868,7 +2968,8 @@ const COMMANDS = {
   commit: cmdCommit, rollback: cmdRollback, deploy: cmdDeploy, status: cmdStatus, scaffold: cmdScaffold,
   review: cmdReview, waive: cmdWaive, eyes: cmdEyes, mail: cmdMail, compare: cmdCompare, 'design-shot': cmdDesignShot, model: cmdModel, 'resume-info': cmdResumeInfo, duo: cmdDuo, who: cmdWho, run: cmdRun, 'run-wait': cmdRunWait, pretest: cmdPretest, adapt: cmdAdapt, setup: cmdSetup, doctor: cmdDoctor, template: cmdTemplate, guard: cmdGuard,
   'install-hook': cmdInstallHook, 'uninstall-hook': cmdUninstallHook,
-  'post-edit': cmdPostEdit, 'usage-hook': cmdUsageHook, 'agent-guard': cmdAgentGuard, 'reply-check': cmdReplyCheck, 'check-files': cmdCheckFiles, stats: cmdStats,
+  'post-edit': cmdPostEdit, 'usage-hook': cmdUsageHook, 'agent-guard': cmdAgentGuard, 'reply-check': cmdReplyCheck,
+  'bash-trim': cmdBashTrim, 'session-context': cmdSessionContext, quiet: cmdQuiet, 'check-files': cmdCheckFiles, stats: cmdStats,
   // сесія для керування з телефона (Remote Control); інтерактивний термінал зберігаємо
   remote: () => process.exit(spawnSync(process.execPath, [path.join(KIT_DIR, 'remote.mjs'), ...process.argv.slice(3)], { stdio: 'inherit' }).status ?? 1),
   'install-memory': cmdInstallMemory, 'uninstall-memory': cmdUninstallMemory,
