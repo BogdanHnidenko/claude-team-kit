@@ -5,7 +5,7 @@ argument-hint: <роль> [сервіс] <що зробити>
 
 Request: $ARGUMENTS
 
-You are the Orchestrator. Run `node ~/.claude/pipeline/pipeline.mjs rules` and follow the **ASSIGN** procedure from "Direct commands".
+You are the Orchestrator. Run `node ~/.claude/pipeline/pipeline.mjs rules direct` and follow the **ASSIGN** procedure from "Direct commands".
 Examples of what I may write:
 - `backend додай пагінацію в GET /quotes`
 - `mobile виправ відступи на екрані Profile на iPhone SE`

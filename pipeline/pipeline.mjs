@@ -1027,27 +1027,37 @@ function checkComments(root, ws, st, serviceNames) {
       if (!CODE_FILE.test(file) || SKIP_FILE.test(file) || !added.size) continue;
       const owner = ownerOf(ws, file);
       if (svcPaths && owner.service && !serviceNames.includes(owner.service) && owner.agent !== 'team-qa' && owner.agent !== 'team-qa-mobile') continue;
-      const abs = path.join(root, file);
-      if (!fs.existsSync(abs)) continue;
-      const lines = fs.readFileSync(abs, 'utf8').split('\n');
-      const vue = file.endsWith('.vue') ? vueScriptRanges(lines) : null;
-      let depth = 0; // rough brace depth, used for level "functions"
-      lines.forEach((raw, i) => {
-        const t = raw.trim();
-        const inScript = !vue || vue.some(([a, b]) => i > a && i < b);
-        if (inScript && added.has(i + 1)) {
-          const kind = DECLARATIONS.find(([, re]) => re.test(t))?.[0];
-          const relevant = kind && (level === 'all' || kind !== 'variable' || depth === 0 || IS_FUNCTION_VALUE.test(t));
-          if (relevant) {
-            const text = attachedComment(lines, i);
-            if (!text) violations.push({ file, line: i + 1, kind, problem: 'missing comment', code: t.slice(0, 90), service: owner.service, agent: owner.agent });
-            else if (!lang.re.test(text)) violations.push({ file, line: i + 1, kind, problem: `comment is not in ${lang.name}`, code: t.slice(0, 90), service: owner.service, agent: owner.agent });
-          }
-        }
-        if (inScript) depth += (raw.match(/\{/g) ?? []).length - (raw.match(/\}/g) ?? []).length;
-      });
+      violations.push(...commentViolationsInFile(root, ws, file, added));
     }
   }
+  return violations;
+}
+/** Порушення правила коментарів в одному файлі; added — номери нових рядків (null = перевірити весь файл). */
+function commentViolationsInFile(root, ws, file, added) {
+  const lang = commentLanguage(ws);
+  const level = ws.conventions?.comments?.level ?? 'all';
+  const owner = ownerOf(ws, file);
+  const abs = path.join(root, file);
+  /** Знайдені порушення. */
+  const violations = [];
+  if (!fs.existsSync(abs)) return violations;
+  const lines = fs.readFileSync(abs, 'utf8').split('\n');
+  const vue = file.endsWith('.vue') ? vueScriptRanges(lines) : null;
+  let depth = 0; // rough brace depth, used for level "functions"
+  lines.forEach((raw, i) => {
+    const t = raw.trim();
+    const inScript = !vue || vue.some(([a, b]) => i > a && i < b);
+    if (inScript && (added === null || added.has(i + 1))) {
+      const kind = DECLARATIONS.find(([, re]) => re.test(t))?.[0];
+      const relevant = kind && (level === 'all' || kind !== 'variable' || depth === 0 || IS_FUNCTION_VALUE.test(t));
+      if (relevant) {
+        const text = attachedComment(lines, i);
+        if (!text) violations.push({ file, line: i + 1, kind, problem: 'missing comment', code: t.slice(0, 90), service: owner.service, agent: owner.agent });
+        else if (!lang.re.test(text)) violations.push({ file, line: i + 1, kind, problem: `comment is not in ${lang.name}`, code: t.slice(0, 90), service: owner.service, agent: owner.agent });
+      }
+    }
+    if (inScript) depth += (raw.match(/\{/g) ?? []).length - (raw.match(/\}/g) ?? []).length;
+  });
   return violations;
 }
 function formatViolations(v) {
@@ -1869,31 +1879,642 @@ function cmdGuard() {
   process.exit(0);
 }
 
+// ------------------------------------- hooks: перевірки після правки (post-edit) і журнал витрат (usage)
+/** Файли, які форматуємо prettier після правки. */
+const FORMAT_FILE = /\.(ts|tsx|js|jsx|mjs|cjs|vue|css|scss|json)$/;
+/** Конфіги prettier: без жодного з них форматування не запускаємо, щоб не переписати стиль проєкту. */
+const PRETTIER_CONFIGS = ['.prettierrc', '.prettierrc.json', '.prettierrc.json5', '.prettierrc.js', '.prettierrc.cjs', '.prettierrc.mjs', '.prettierrc.ts', '.prettierrc.yaml', '.prettierrc.yml', '.prettierrc.toml', 'prettier.config.js', 'prettier.config.cjs', 'prettier.config.mjs', 'prettier.config.ts'];
+/** Конфіги eslint (flat і старі): без них eslint не запускаємо. */
+const ESLINT_CONFIGS = ['eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs', 'eslint.config.ts', 'eslint.config.mts', 'eslint.config.cts', '.eslintrc', '.eslintrc.js', '.eslintrc.cjs', '.eslintrc.json', '.eslintrc.yml', '.eslintrc.yaml'];
+/** Ролі-розробники: після їх запуску в Gemini/Codex проганяємо ті самі перевірки, що й hook post-edit у Claude. */
+const DEV_ROLES = new Set(['team-backend', 'team-frontend', 'team-mobile']);
+/** Скільки рядків проблем максимум повертаємо агенту за раз (решта — «ще N»), щоб не роздувати контекст. */
+const POST_EDIT_MAX_LINES = 10;
+
+/** Перетворює glob (**, *, ?) на RegExp для шляху відносно кореня workspace. */
+function globToRegExp(glob) {
+  /** Тіло регулярного виразу, яке збираємо посимвольно. */
+  let re = '';
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === '*' && glob[i + 1] === '*') { re += glob[i + 2] === '/' ? '(?:.*/)?' : '.*'; i += glob[i + 2] === '/' ? 2 : 1; }
+    else if (c === '*') re += '[^/]*';
+    else if (c === '?') re += '[^/]';
+    else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${re}$`);
+}
+
+/** Чи підпадає файл під виключення аудиту (lock-файли, dist, docs…) або conventions.comments.exclude. */
+function isExcludedFile(ws, rel) {
+  return [...AUDIT_EXCLUDES, ...(ws.conventions?.comments?.exclude ?? [])].some((g) => globToRegExp(g).test(rel));
+}
+
+/** Шукає вгору від dir (не вище stop) теку з одним із файлів names або з ключем pkgKey у package.json. */
+function findUp(dir, stop, names, pkgKey) {
+  /** Поточна тека пошуку. */
+  let d = dir;
+  for (;;) {
+    if (names.some((n) => fs.existsSync(path.join(d, n)))) return d;
+    if (pkgKey && readJson(path.join(d, 'package.json'), {})?.[pkgKey]) return d;
+    if (d === stop || path.dirname(d) === d) return null;
+    d = path.dirname(d);
+  }
+}
+
+/** Локальний бінарник node_modules/.bin/<name> вгору від dir до stop (глобальні не беремо: версія має бути проєктна). */
+function localBin(dir, stop, name) {
+  /** Поточна тека пошуку. */
+  let d = dir;
+  for (;;) {
+    const bin = path.join(d, 'node_modules', '.bin', process.platform === 'win32' ? `${name}.cmd` : name);
+    if (fs.existsSync(bin)) return bin;
+    if (d === stop || path.dirname(d) === d) return null;
+    d = path.dirname(d);
+  }
+}
+
+/** Номери доданих/змінених рядків файлу відносно HEAD; null = файл новий або не в git (перевіряємо весь). */
+function addedLinesOfFile(abs) {
+  const dir = path.dirname(abs);
+  const top = spawnSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' });
+  if (top.status !== 0) return null;
+  /** Корінь git-репозиторію, якому належить файл. */
+  const repo = top.stdout.trim();
+  const relToRepo = posix(path.relative(repo, abs));
+  if (spawnSync('git', ['-C', repo, 'ls-files', '--error-unmatch', relToRepo], { encoding: 'utf8' }).status !== 0) return null;
+  const diff = spawnSync('git', ['-C', repo, 'diff', '-U0', '--no-color', 'HEAD', '--', relToRepo], { encoding: 'utf8', maxBuffer: 1 << 26 });
+  return addedLines(diff.stdout ?? '').get(relToRepo) ?? new Set();
+}
+
+/** Усі перевірки одного файлу після правки: prettier --write, eslint --fix, коментарі. Повертає { problems, fixed }. */
+function postEditChecks(root, ws, rel) {
+  /** Що вмикати: workspace.json → pipeline.postEdit (false — усе вимкнено). */
+  const cfg = ws.pipeline?.postEdit === false ? null : { format: true, lint: true, comments: true, ...(ws.pipeline?.postEdit ?? {}) };
+  /** Знайдені проблеми (рядки для агента) і що виправлено автоматично. */
+  const problems = []; const fixed = [];
+  if (!cfg || isExcludedFile(ws, rel)) return { problems, fixed };
+  const abs = path.join(root, rel);
+  if (!fs.existsSync(abs)) return { problems, fixed };
+  const svc = ws.services.find((s) => s.name === ownerOf(ws, rel).service);
+  /** Тека сервісу: звідти запускаємо інструменти, вище неї (крім кореня) не шукаємо. */
+  const svcDir = svc ? path.resolve(root, svc.path) : root;
+  const dir = path.dirname(abs);
+  if (cfg.format && FORMAT_FILE.test(rel) && findUp(dir, root, PRETTIER_CONFIGS, 'prettier')) {
+    const bin = localBin(dir, root, 'prettier');
+    if (bin) {
+      const before = fs.readFileSync(abs, 'utf8');
+      const r = spawnSync(bin, ['--write', '--log-level', 'warn', abs], { cwd: svcDir, encoding: 'utf8', timeout: 20000 });
+      if (r.status === 0 && fs.readFileSync(abs, 'utf8') !== before) fixed.push('prettier');
+      else if (r.status !== 0 && /SyntaxError|\[error\]/.test(`${r.stderr}`)) problems.push(`prettier: ${String(r.stderr).trim().split('\n').slice(0, 2).join(' ')}`);
+    }
+  }
+  if (cfg.lint && CODE_FILE.test(rel) && findUp(dir, root, ESLINT_CONFIGS, 'eslintConfig')) {
+    const bin = localBin(dir, root, 'eslint');
+    if (bin) {
+      /** eslint 9 знає --no-warn-ignored; eslint 8 на нього падає — тоді повторюємо без нього. */
+      const lint = (extra) => spawnSync(bin, ['--fix', '--quiet', '--format', 'unix', ...extra, abs], { cwd: svcDir, encoding: 'utf8', timeout: 45000, maxBuffer: 1 << 24 });
+      let r = lint(['--no-warn-ignored']);
+      if (r.status === 2 && /no-warn-ignored/.test(`${r.stderr}${r.stdout}`)) r = lint([]);
+      if (r.status === 1) problems.push(...String(r.stdout).split('\n').filter((l) => /:\d+:\d+:/.test(l)).map((l) => `eslint ${posix(l).replace(`${posix(root)}/`, '')}`));
+    }
+  }
+  if (cfg.comments && commentsEnforced(ws) && CODE_FILE.test(rel) && !SKIP_FILE.test(rel)) {
+    const added = addedLinesOfFile(abs);
+    if (added === null || added.size) problems.push(...commentViolationsInFile(root, ws, rel, added).map((v) => `comments ${v.file}:${v.line} [${v.kind}] ${v.problem} → ${v.code}`));
+  }
+  return { problems, fixed };
+}
+
+/** Короткий текст проблем для агента: не більше POST_EDIT_MAX_LINES рядків. */
+function problemsText(problems) {
+  const head = problems.slice(0, POST_EDIT_MAX_LINES);
+  return [...head, ...(problems.length > head.length ? [`… and ${problems.length - head.length} more (fix these first, they will show again)`] : [])].join('\n');
+}
+
+/** Hook PostToolUse (Edit|Write|MultiEdit): перевіряє щойно змінений файл і повертає агенту лише проблеми. */
+function cmdPostEdit() {
+  /** JSON події від Claude Code. */
+  let input = {};
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
+  const file = input.tool_input?.file_path;
+  if (!file) process.exit(0);
+  const abs = path.resolve(input.cwd || process.cwd(), file);
+  const root = findRoot(path.dirname(abs));
+  if (!root) process.exit(0); // лише всередині team-workspace
+  const rel = cleanPath(path.relative(root, abs));
+  const ws = readJson(path.join(root, MANIFEST_REL), null);
+  if (!ws?.services) process.exit(0);
+  /** Результат перевірок; будь-яка внутрішня помилка не повинна заважати агенту. */
+  let res = { problems: [], fixed: [] };
+  try { res = postEditChecks(root, ws, rel); } catch { process.exit(0); }
+  if (!res.problems.length) process.exit(0);
+  process.stdout.write(JSON.stringify({
+    decision: 'block',
+    reason: `Post-edit checks for ${rel}${res.fixed.length ? ` (auto-fixed: ${res.fixed.join(', ')})` : ''} — fix now, before you report:\n${problemsText(res.problems)}`,
+  }));
+  process.exit(0);
+}
+
+/** Змінені й нові файли робочої копії в теці сервісу (для перевірок після ролі в Gemini/Codex). */
+function changedFilesIn(root, svcPath) {
+  const dir = path.resolve(root, svcPath);
+  const top = spawnSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' });
+  if (top.status !== 0) return [];
+  const repo = top.stdout.trim();
+  const st = spawnSync('git', ['-C', repo, 'status', '--porcelain', '-uall', '--', dir], { encoding: 'utf8', maxBuffer: 1 << 24 });
+  return String(st.stdout).split('\n').filter((l) => l && !l.startsWith(' D') && !l.startsWith('D '))
+    .map((l) => l.slice(3).replace(/^.* -> /, '').replace(/^"|"$/g, ''))
+    .map((f) => cleanPath(path.relative(root, path.join(repo, f))))
+    .filter((f) => !/(^|\/)node_modules\//.test(f));
+}
+
+/** pl check-files <file..> | --service <name>: ті самі перевірки, що й hook post-edit (для Gemini/Codex і вручну). Exit 1 — є проблеми. */
+function cmdCheckFiles({ pos, flags }) {
+  const { root, ws } = loadWorkspace();
+  /** Файли для перевірки: передані явно або всі змінені в сервісі. */
+  const files = flags.service ? changedFilesIn(root, getService(ws, flags.service).path) : pos.map((f) => cleanPath(path.relative(root, path.resolve(f))));
+  if (!files.length) return log('✔ check-files: nothing changed');
+  /** Усі проблеми з усіх файлів. */
+  const all = [];
+  for (const rel of files) all.push(...postEditChecks(root, ws, rel).problems);
+  if (!all.length) return log(`✔ check-files: ${files.length} file(s) clean`);
+  log(problemsText(all));
+  process.exit(1);
+}
+
+/** Сумарні витрати з транскрипту JSONL: токени за унікальними відповідями моделі, виклики інструментів, проміжок часу. */
+function transcriptUsage(file, skipSidechain) {
+  /** Відповіді моделі за id (одне повідомлення може бути записане кількома рядками — беремо останній usage). */
+  const msgs = new Map();
+  /** Унікальні виклики інструментів. */
+  const tools = new Set();
+  /** Час першого й останнього запису (мс). */
+  let first = null; let last = null;
+  let text = '';
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return null; }
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    if (skipSidechain && e.isSidechain) continue;
+    const ts = Date.parse(e.timestamp ?? '');
+    if (!Number.isNaN(ts)) { first ??= ts; last = ts; }
+    const m = e.message;
+    if (e.type !== 'assistant' || !m) continue;
+    if (m.usage) msgs.set(m.id ?? e.uuid, { usage: m.usage, model: m.model });
+    for (const c of Array.isArray(m.content) ? m.content : []) if (c?.type === 'tool_use') tools.add(c.id ?? `${tools.size}`);
+  }
+  /** Підсумок по всіх відповідях. */
+  const sum = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: msgs.size, tools: tools.size, ms: first && last ? last - first : 0, model: null };
+  /** Скільки відповідей дала кожна модель (у підсумок — найчастіша). */
+  const models = {};
+  for (const { usage: u, model } of msgs.values()) {
+    sum.input += u.input_tokens ?? 0; sum.output += u.output_tokens ?? 0;
+    sum.cacheRead += u.cache_read_input_tokens ?? 0; sum.cacheWrite += u.cache_creation_input_tokens ?? 0;
+    if (model) models[model] = (models[model] ?? 0) + 1;
+  }
+  sum.model = Object.entries(models).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+  return sum;
+}
+
+/** Числові поля журналу витрат. */
+const USAGE_FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'tools', 'ms'];
+
+/** Задача, до якої записуємо витрати: відкрита, інакше остання змінена, інакше adhoc. */
+function usageTaskId(root) {
+  const tasks = readJson(tasksPath(root), { tasks: [] }).tasks ?? [];
+  const sorted = [...tasks].sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')));
+  return (sorted.find((t) => t.status === 'IN_PROGRESS' || t.status === 'BLOCKED') ?? sorted[0])?.id ?? 'adhoc';
+}
+
+/** Додає рядок у .pipeline/<id>/events.jsonl. */
+function appendUsageEvent(root, id, event) {
+  const file = path.join(taskDir(root, id), 'events.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, `${JSON.stringify({ ts: now(), task: id, ...event })}\n`);
+}
+
+/** Hook SubagentStop / Stop: дописує в журнал приріст витрат агента (або оркестратора) з останнього запису. */
+function cmdUsageHook() {
+  /** JSON події від Claude Code. */
+  let input = {};
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
+  try {
+    const root = findRoot(input.cwd || process.cwd());
+    if (!root) process.exit(0);
+    const sub = input.hook_event_name === 'SubagentStop';
+    /** Транскрипт: свій у субагента, головний — в оркестратора (без вкладених гілок). */
+    const file = sub ? input.agent_transcript_path : input.transcript_path;
+    if (!file) process.exit(0);
+    const totals = transcriptUsage(file.replace(/^~(?=\/)/, os.homedir()), !sub);
+    if (!totals) process.exit(0);
+    /** Ключ лічильника: агент або сесія; зберігаємо останні підсумки, щоб писати лише приріст. */
+    const key = sub ? `agent:${input.agent_id}` : `main:${input.session_id}`;
+    const cursorFile = path.join(root, '.pipeline', '.usage-cursor.json');
+    const cursor = readJson(cursorFile, {});
+    const prev = cursor[key] ?? {};
+    const delta = Object.fromEntries(USAGE_FIELDS.map((f) => [f, Math.max(0, (totals[f] ?? 0) - (prev[f] ?? 0))]));
+    cursor[key] = { ...Object.fromEntries(USAGE_FIELDS.map((f) => [f, totals[f]])), at: now() };
+    for (const [k, v] of Object.entries(cursor)) if (Date.now() - Date.parse(v.at ?? 0) > 14 * 864e5) delete cursor[k]; // старі ключі прибираємо
+    writeJson(cursorFile, cursor);
+    if (!delta.input && !delta.output && !delta.cacheRead && !delta.cacheWrite) process.exit(0);
+    appendUsageEvent(root, usageTaskId(root), {
+      agent: sub ? (input.agent_type || 'subagent') : 'orchestrator', host: 'claude', model: totals.model,
+      ...delta, ms: sub ? delta.ms : undefined, // час оркестратора включає паузи людини — не рахуємо
+    });
+  } catch { /* журнал не критичний */ }
+  process.exit(0);
+}
+
+/** Токени Codex з логу `codex exec` (рядок «tokens used …»), якщо він є; інакше null. */
+function codexTokens(raw) {
+  const m = /tokens used[:\s]*([\d,\s]+)/i.exec(String(raw ?? ''));
+  return m ? Number(m[1].replace(/[,\s]/g, '')) || null : null;
+}
+
+/** Вага токенів для частки витрат: читання з кешу ~10× дешевше за звичайний вхід, запис у кеш ~1.25×. */
+const usageWeight = (e) => (e.input ?? 0) + (e.cacheWrite ?? 0) * 1.25 + (e.cacheRead ?? 0) * 0.1 + (e.output ?? 0) * 5 + (e.totalTokens ?? 0);
+
+/** Скорочує число: 1234567 → 1.2M. */
+const short = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n ?? 0));
+
+/** pl stats [<id>|--all] [--json]: витрати по ролях із журналу events.jsonl. */
+function cmdStats({ pos, flags }) {
+  const { root } = loadWorkspace();
+  /** Задачі, які показуємо. */
+  const ids = flags.all ? fs.readdirSync(path.join(root, '.pipeline')).filter((d) => fs.existsSync(path.join(taskDir(root, d), 'events.jsonl'))) : [pos[0] ?? usageTaskId(root)];
+  /** Усі події вибраних задач. */
+  const events = ids.flatMap((id) => {
+    const f = path.join(taskDir(root, id), 'events.jsonl');
+    return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean) : [];
+  });
+  if (!events.length) return log(`No usage yet for ${ids.join(', ')} (the journal fills while agents work; Claude Code hooks: re-run install.sh).`);
+  /** Підсумки по агентах (агент + хост). */
+  const by = new Map();
+  for (const e of events) {
+    const k = `${e.agent}${e.host && e.host !== 'claude' ? ` (${e.host})` : ''}`;
+    const a = by.get(k) ?? { agent: k, runs: 0, models: new Set(), input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, tools: 0, ms: 0, failed: 0 };
+    a.runs++; if (e.model) a.models.add(String(e.model).replace(/^claude-/, ''));
+    for (const f of ['input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens', 'tools', 'ms']) a[f] += e[f] ?? 0;
+    if (e.ok === false) a.failed++;
+    by.set(k, a);
+  }
+  const rows = [...by.values()].sort((a, b) => usageWeight(b) - usageWeight(a));
+  const total = rows.reduce((s, a) => s + usageWeight(a), 0) || 1;
+  if (flags.json) return log(JSON.stringify(rows.map((a) => ({ ...a, models: [...a.models], share: usageWeight(a) / total })), null, 2));
+  log(`Task: ${ids.join(', ')}`);
+  table(['agent', 'runs', 'model', 'tools', 'min', 'input', 'cache r', 'cache w', 'output', 'other', 'share'], rows.map((a) => [
+    a.agent, `${a.runs}${a.failed ? ` (${a.failed} failed)` : ''}`, [...a.models].join(',') || '-', a.tools || '-', a.ms ? (a.ms / 60000).toFixed(1) : '-',
+    short(a.input), short(a.cacheRead), short(a.cacheWrite), short(a.output), a.totalTokens ? short(a.totalTokens) : '-', `${Math.round((usageWeight(a) / total) * 100)}%`,
+  ]));
+  log('share = weighted tokens (cache read ×0.1, cache write ×1.25, output ×5; model price not included); "other" = Codex total tokens. Gemini runs are logged without tokens.');
+}
+
+// ------------------------------- hooks: межі запису, ліміт викликів, формат відповіді субагента
+/** Інструменти, що пишуть файли: для них перевіряємо межі запису ролі. */
+const WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+/** Ліміт викликів інструментів за один запуск ролі (перевизначається в workspace.json → pipeline.maxToolCalls.<роль>). */
+const TOOL_CALL_LIMITS = { 'team-scout': 60, 'team-reviewer': 80, 'team-designer': 200, 'team-backend': 250, 'team-frontend': 250, 'team-mobile': 250, 'team-qa': 400, 'team-qa-mobile': 400 };
+/** Формат фінальної відповіді ролей (з agents/*.md): чи потрібен рядок STATUS і скільки рядків максимум. */
+const REPLY_RULES = {
+  'team-backend': { status: true, max: 15 }, 'team-frontend': { status: true, max: 15 }, 'team-mobile': { status: true, max: 15 },
+  'team-designer': { status: true, max: 12 }, 'team-qa': { status: true, max: 12 }, 'team-qa-mobile': { status: true, max: 12 },
+  'team-reviewer': { status: false, max: 6 }, 'team-scout': { status: true, max: 5 },
+};
+/** Запас понад ліміт рядків, щоб не чіплятися до 16-го рядка замість 15. */
+const REPLY_SLACK = 4;
+/** Скільки разів розробник може запустити ту саму команду, не змінивши жодного файлу. */
+const SAME_CMD_LIMIT = 2;
+
+/** Чи може роль agent писати файл rel (шлях від кореня workspace). Повертає null — можна, або текст причини відмови. */
+function writeScopeProblem(root, ws, agent, rel) {
+  if (rel.startsWith('../') || path.isAbsolute(rel)) return null; // поза workspace (тимчасові файли) — не наша зона
+  const under = (p) => p && (rel === cleanPath(p) || rel.startsWith(`${cleanPath(p)}/`));
+  // службові файли пайплайна змінює лише рушій
+  if (/^\.pipeline\/(workspace\.json|tasks\.json|[^/]+\/state\.json)$/.test(rel)) return `${rel} is managed by the pipeline engine — use ${PL} commands, never edit it`;
+  if (rel.startsWith('.pipeline/')) return null; // звіти й робочі файли ролей
+  if (agent === 'team-designer') return under('docs/design') ? null : 'the designer writes only docs/design/ and .pipeline/<id>/';
+  if (agent === 'team-qa') return under(ws.e2e?.path) ? null : `the web tester writes only .pipeline/<id>/ and ${ws.e2e?.path ?? 'the e2e folder'}`;
+  if (agent === 'team-qa-mobile') return under(ws.e2eMobile?.path) ? null : `the mobile tester writes only .pipeline/<id>/ and ${ws.e2eMobile?.path ?? 'the e2eMobile folder'}`;
+  if (agent === 'team-scout' || agent === 'team-reviewer') return `${agent} is read-only: it writes only its report under .pipeline/<id>/`;
+  if (!DEV_ROLES.has(agent)) return null;
+  if (agent === 'team-backend' && under(ws.contracts?.path)) return null; // контракт свого сервісу, коли спека це вимагає
+  const owner = ownerOf(ws, rel);
+  if (owner.agent !== agent) return `${rel} belongs to ${owner.agent}${owner.service ? ` (service ${owner.service})` : ''}, not to you. Reply STATUS: BLOCKED and say what is needed there`;
+  // якщо є відкрита задача — лише її сервіси
+  const id = usageTaskId(root);
+  const st = id !== 'adhoc' && fs.existsSync(statePath(root, id)) ? readJson(statePath(root, id), {}) : null;
+  if (st?.services?.length && owner.service && !st.services.includes(owner.service)) return `service ${owner.service} is not part of task ${id} (${st.services.join(', ')}). Reply STATUS: BLOCKED; the orchestrator adds it with "${PL} add"`;
+  return null;
+}
+
+/** Команди, які скаут може запускати в Bash (лише читання). */
+const SCOUT_COMMANDS = new Set(['cat', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'rg', 'ls', 'find', 'wc', 'sed', 'git', 'pwd', 'tree', 'file', 'stat', 'sort', 'uniq', 'cut', 'jq', 'diff', 'basename', 'dirname', 'realpath', 'echo', 'node']);
+/** Підкоманди git, що нічого не змінюють. */
+const SCOUT_GIT = new Set(['show', 'log', 'diff', 'blame', 'grep', 'ls-files', 'ls-tree', 'status', 'rev-parse', 'shortlog', 'describe', 'cat-file']);
+/** Команди рушія, які скаут може викликати. */
+const SCOUT_PL = /pipeline\.mjs\s+(services|conventions|current|status|owner|who|detect)\b/;
+
+/** Чому команда скаута не є «лише читанням» (null — можна). */
+function readOnlyProblem(cmd) {
+  // безпечні перенаправлення прибираємо, решта перенаправлень — запис у файл
+  const c = cmd.replace(/\d?>\s*\/dev\/null|2>&1/g, '');
+  if (/`|\$\(/.test(c)) return 'no command substitution ($(...) or backticks)';
+  if (/(^|[^<])>/.test(c) || /\btee\b/.test(c)) return 'no output redirection: you write only .pipeline/<id>/context.md with your Write tool';
+  for (const seg of c.split(/\|\||&&|;|\||\n/).map((x) => x.trim()).filter(Boolean)) {
+    const words = seg.replace(/^(\w+=\S*\s+)+/, '').split(/\s+/);
+    const bin = path.basename(words[0] ?? '');
+    if (!SCOUT_COMMANDS.has(bin)) return `"${bin}" is not a read-only command`;
+    if (bin === 'git' && !SCOUT_GIT.has(words.find((w, i) => i > 0 && !w.startsWith('-')) ?? '')) return 'only read-only git: show, log, diff, blame, grep, ls-files, status';
+    if (bin === 'sed' && (!words.includes('-n') || words.some((w) => /^-[a-zA-Z]*i/.test(w)))) return 'sed only as "sed -n" (reading), never -i';
+    if (bin === 'find' && words.some((w) => /^-(delete|exec|execdir|ok|fprint)/.test(w))) return 'find without -delete / -exec';
+    if (bin === 'node' && !SCOUT_PL.test(seg)) return 'node only for read-only pipeline commands (services, conventions, current, status, owner)';
+  }
+  return null;
+}
+
+/** Дії головної сесії, які означають «оркестратор сам досліджує код». */
+function isOrchestratorDigging(tool, input, root) {
+  if (tool === 'Grep' || tool === 'Glob') return true;
+  if (tool === 'Read') {
+    const rel = cleanPath(path.relative(root, path.resolve(input.cwd || root, String(input.tool_input?.file_path ?? ''))));
+    return !/^(\.pipeline\/|docs\/)/.test(rel) && !/(^|\/)(CLAUDE|AGENTS)\.md$/.test(rel);
+  }
+  if (tool === 'Bash') {
+    const cmd = String(input.tool_input?.command ?? '');
+    return !/pipeline\.mjs/.test(cmd) && (/node_modules/.test(cmd) || /(^|[;&|]\s*)(cat|head|tail|sed|grep|rg|find)\b|\bgit\s+(show|log|diff|blame)\b/.test(cmd));
+  }
+  return false;
+}
+
+/** Лічильник досліджень оркестратора у відкритій задачі: нагадування кожні N читань, жорсткий ліміт — лише якщо заданий. */
+function orchestratorWatch(input, root) {
+  const ws = readJson(path.join(root, MANIFEST_REL), {});
+  const tasks = readJson(tasksPath(root), { tasks: [] }).tasks ?? [];
+  const open = tasks.filter((t) => t.status === 'IN_PROGRESS').sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))[0];
+  if (!open || !isOrchestratorDigging(String(input.tool_name ?? ''), input, root)) return null;
+  const dir = path.join(root, '.pipeline', '.agents');
+  const file = path.join(dir, `main-${String(input.session_id ?? 'x').replace(/[^\w.-]/g, '_')}.json`);
+  const prev = readJson(file, {});
+  const st = prev.task === open.id ? prev : { task: open.id, reads: 0 };
+  st.reads++;
+  try { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(file, JSON.stringify(st)); } catch { /* не критично */ }
+  const every = Number(ws.pipeline?.orchestratorReadWarn ?? 10);
+  const hard = Number(ws.pipeline?.orchestratorReadLimit ?? 0);
+  const advice = `Investigation is not the orchestrator's job: call team-scout again with exact questions (it has read-only Bash: git show/log, grep, node_modules sources) or give the developer "find the root cause and fix" with the symptoms. Read only .pipeline/${open.id}/context.md and specs yourself.`;
+  if (hard && st.reads > hard) return ['deny', `Orchestrator read limit (${hard}) for task ${open.id} reached. ${advice}`];
+  if (st.reads % every === 0) return [null, `Note: you (the orchestrator, the most expensive model) have done ${st.reads} code reads/searches yourself in task ${open.id}. ${advice}`];
+  return null;
+}
+
+/** Відповідь hook PreToolUse: заборона з поясненням для агента або додатковий контекст. */
+function preToolOutput(decision, text) {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...(decision ? { permissionDecision: decision, permissionDecisionReason: text } : { additionalContext: text }) } }));
+  process.exit(0);
+}
+
+/** Hook PreToolUse для ролей набору (team-*): ліміт викликів, однакові команди поспіль, межі запису. */
+function cmdAgentGuard() {
+  /** JSON події від Claude Code. */
+  let input = {};
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
+  const agent = String(input.agent_type ?? '');
+  if (!agent && !input.agent_id) { // головна сесія (оркестратор): лише лічильник власних розслідувань
+    const root = findRoot(input.cwd || process.cwd());
+    /** Нагадування або заборона для оркестратора. */
+    let out = null;
+    try { out = root ? orchestratorWatch(input, root) : null; } catch { out = null; }
+    if (out) preToolOutput(out[0], out[1]);
+    process.exit(0);
+  }
+  if (!MODEL_MATRIX[agent]) process.exit(0); // чужі агенти — без обмежень
+  const root = findRoot(input.cwd || process.cwd());
+  if (!root) process.exit(0);
+  const ws = readJson(path.join(root, MANIFEST_REL), null);
+  if (!ws?.services) process.exit(0);
+  const tool = String(input.tool_name ?? '');
+  /** Лічильники цього запуску ролі (за agent_id). */
+  const dir = path.join(root, '.pipeline', '.agents');
+  const file = path.join(dir, `${String(input.agent_id ?? 'unknown').replace(/[^\w.-]/g, '_')}.json`);
+  const st = readJson(file, { agent, calls: 0, sinceEdit: {}, warned: false });
+  st.calls++;
+  const limit = Number(ws.pipeline?.maxToolCalls?.[agent] ?? TOOL_CALL_LIMITS[agent]);
+  /** Рішення, яке повернемо після збереження лічильників. */
+  let out = null;
+  if (st.calls > limit) {
+    out = ['deny', `Tool-call limit for ${agent} reached (${limit}). Stop now: do not call more tools. Reply with STATUS: BLOCKED, what is done, what is left and why it took so long.`];
+  } else if (tool === 'Bash' && agent === 'team-scout') { // скаут: shell лише для читання
+    const problem = readOnlyProblem(String(input.tool_input?.command ?? ''));
+    if (problem) out = ['deny', `team-scout has a read-only shell: ${problem}. Allowed: git show/log/diff/blame/grep, grep/rg, cat/head/tail, sed -n, ls/find, wc.`];
+  } else if (tool === 'Bash' && DEV_ROLES.has(agent)) { // тестувальники й дизайнер законно повторюють ті самі команди (eyes, design-shot)
+    const cmd = String(input.tool_input?.command ?? '').trim().replace(/\s+/g, ' ');
+    st.sinceEdit[cmd] = (st.sinceEdit[cmd] ?? 0) + 1;
+    if (st.sinceEdit[cmd] > SAME_CMD_LIMIT) out = ['deny', `You already ran this exact command ${SAME_CMD_LIMIT} times without changing any file. Repeating it will not help: fix the cause, try a different approach, or reply STATUS: BLOCKED with the error text.`];
+  } else if (WRITE_TOOLS.has(tool)) {
+    const target = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
+    const problem = target ? writeScopeProblem(root, ws, agent, cleanPath(path.relative(root, path.resolve(input.cwd || root, target)))) : null;
+    if (problem) out = ['deny', `Write blocked by team-kit scope: ${problem}.`];
+    else st.sinceEdit = {}; // файл змінено — повтор команди знову має сенс
+  }
+  if (!out && !st.warned && st.calls >= Math.floor(limit * 0.8)) {
+    st.warned = true;
+    out = [null, `Note: ${st.calls} of ${limit} tool calls used for this ${agent} run. Wrap up: finish the essential part and reply.`];
+  }
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(st));
+    for (const f of fs.readdirSync(dir)) { const p = path.join(dir, f); if (Date.now() - fs.statSync(p).mtimeMs > 3 * 864e5) fs.rmSync(p, { force: true }); } // старі лічильники
+  } catch { /* лічильник не критичний */ }
+  if (out) preToolOutput(out[0], out[1]);
+  process.exit(0);
+}
+
+/** Що не так із фінальною відповіддю ролі: порожній список — усе гаразд. */
+function replyProblems(agent, text) {
+  const rule = REPLY_RULES[agent];
+  if (!rule) return [];
+  /** Значущі рядки відповіді (без порожніх і рамок блоку коду). */
+  const lines = String(text ?? '').split('\n').filter((l) => l.trim() && !/^\s*```/.test(l));
+  const problems = [];
+  if (!lines.length) problems.push('the final reply is empty');
+  if (rule.status && !/^\W*STATUS:\s*\**\s*(DONE|BLOCKED|QUESTIONS)\b/m.test(text ?? '')) problems.push('there is no "STATUS: DONE | BLOCKED | QUESTIONS" line');
+  if (lines.length > rule.max + REPLY_SLACK) problems.push(`it has ${lines.length} lines, the limit is ${rule.max}: move details into your report file under .pipeline/<id>/`);
+  return problems;
+}
+
+/** Hook SubagentStop (ролі team-*): якщо відповідь не за форматом — роль один раз переписує її сама. */
+function cmdReplyCheck() {
+  /** JSON події від Claude Code. */
+  let input = {};
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
+  if (input.stop_hook_active) process.exit(0); // вже переписувала — більше не тримаємо, щоб не зациклити
+  const agent = String(input.agent_type ?? '');
+  if (!REPLY_RULES[agent] || !findRoot(input.cwd || process.cwd())) process.exit(0);
+  const problems = replyProblems(agent, input.last_assistant_message);
+  if (!problems.length) process.exit(0);
+  process.stdout.write(JSON.stringify({ decision: 'block', reason: `Your final reply does not follow the ${agent} reply format: ${problems.join('; ')}. Do not redo the work. Write ONLY the final reply again, in the format from the end of your instructions.` }));
+  process.exit(0);
+}
+
+/** Змінені файли в усіх сервісах workspace (для перевірки меж запису після ролі в Gemini/Codex). */
+function changedFilesAll(root, ws) {
+  /** Унікальні шляхи (кілька сервісів можуть жити в одному репозиторії). */
+  const seen = new Set();
+  for (const s of ws.services) for (const f of changedFilesIn(root, s.path)) seen.add(f);
+  return seen;
+}
+
+// --------------------------------- hooks: обрізання шумного виводу, стан задачі на старті сесії
+/** «Шумні» команди: тести, збірки, встановлення пакетів. Лише їхній вивід скорочуємо (cat, git diff, pl rules — ніколи). */
+const NOISY_CMD = /^(\S+=\S+\s+)*(npm|pnpm|yarn|bun|npx|pnpx|bunx|jest|vitest|tsc|eslint|playwright|pod|xcodebuild|xcrun|gradle|\.\/gradlew|gradlew|expo|eas|docker|docker-compose|pip3?|poetry|cargo|go|make|mvn|composer|dotnet|flutter)\b/;
+/** Рядки, які завжди лишаємо: помилки, падіння тестів, підсумки. */
+const IMPORTANT_LINE = /(error|fail|failed|failing|✖|✗|×|panic|exception|cannot|could not|not found|missing|denied|ERR!|FAIL\b|Tests?:|Test Suites:|passed|\d+ (problems?|errors?|warnings?))/i;
+/** Скільки рядків лишаємо: початок, кінець, важливі з середини; і з якого розміру взагалі скорочуємо. */
+const TRIM = { head: 15, tail: 40, important: 60, minLines: 150, minChars: 12000 };
+
+/** Скорочує довгий текст: початок + важливі рядки з середини + кінець, з позначкою, скільки пропущено. */
+function trimText(text, logRel, limits = TRIM) {
+  const lines = String(text ?? '').split('\n');
+  if (lines.length < limits.minLines && String(text ?? '').length < limits.minChars) return text;
+  const head = lines.slice(0, limits.head);
+  const tail = lines.slice(-limits.tail);
+  const middle = lines.slice(limits.head, lines.length - limits.tail);
+  /** Важливі рядки з середини (не більше limits.important). */
+  const important = middle.filter((l) => IMPORTANT_LINE.test(l)).slice(0, limits.important);
+  const skipped = middle.length - important.length;
+  return [...head, `… [${skipped} lines omitted by team-kit; full output: ${logRel}] …`, ...important, ...(important.length ? ['…'] : []), ...tail].join('\n');
+}
+
+/** Зберігає повний вивід у .pipeline/logs/ і повертає відносний шлях (старші за 3 дні логи прибирає). */
+function saveFullLog(root, name, body) {
+  const dir = path.join(root, '.pipeline', 'logs');
+  fs.mkdirSync(dir, { recursive: true });
+  try { for (const f of fs.readdirSync(dir)) { const p = path.join(dir, f); if (Date.now() - fs.statSync(p).mtimeMs > 3 * 864e5) fs.rmSync(p, { force: true }); } } catch { /* не критично */ }
+  const file = path.join(dir, `${new Date().toISOString().replace(/[:.]/g, '-')}-${name.replace(/[^\w.-]/g, '_')}.log`);
+  fs.writeFileSync(file, body);
+  return cleanPath(path.relative(root, file));
+}
+
+/** Hook PostToolUse (Bash): довгий вивід тестів/збірок замінюємо скороченим, повний — у файл. */
+/** Рядок довший за це (мініфікований код, .map, base64) обрізаємо: агенту він нічого не дає, а токенів коштує тисячі. */
+const LONG_LINE = 400;
+
+/** Обрізає задовгі рядки, лишаючи початок і позначку, скільки символів прибрано. */
+function clipLongLines(text) {
+  return String(text ?? '').split('\n').map((l) => (l.length > LONG_LINE ? `${l.slice(0, LONG_LINE)} … [+${l.length - LONG_LINE} chars cut by team-kit]` : l)).join('\n');
+}
+
+/** Hook PostToolUse (Bash): задовгі рядки обрізає завжди, довгий вивід тестів/збірок скорочує до важливого; повний — у файл. */
+function cmdBashTrim() {
+  /** JSON події від Claude Code. */
+  let input = {};
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
+  try {
+    const cmd = String(input.tool_input?.command ?? '').trim();
+    const res = input.tool_response;
+    // вивід рушія (rules, services, current --json…) не чіпаємо ніколи
+    if (/pipeline\.mjs/.test(cmd) || !res || typeof res !== 'object' || res.isImage) process.exit(0);
+    const root = findRoot(input.cwd || process.cwd());
+    if (!root) process.exit(0);
+    const ws = readJson(path.join(root, MANIFEST_REL), {});
+    if (ws.pipeline?.trimOutput === false) process.exit(0);
+    const limits = { ...TRIM, ...(typeof ws.pipeline?.trimOutput === 'object' ? ws.pipeline.trimOutput : {}) };
+    const stdout = String(res.stdout ?? ''); const stderr = String(res.stderr ?? '');
+    const big = (t) => t.split('\n').length >= limits.minLines || t.length >= limits.minChars;
+    /** Шумна команда з великим виводом — скорочуємо до важливого; інакше лише задовгі рядки. */
+    const shorten = NOISY_CMD.test(cmd) && (big(stdout) || big(stderr));
+    const outA = clipLongLines(stdout); const errA = clipLongLines(stderr);
+    if (!shorten && outA === stdout && errA === stderr) process.exit(0);
+    const logRel = saveFullLog(root, `${input.agent_type || 'main'}-${cmd.split(/\s+/).slice(0, 3).join('-')}`, `$ ${cmd}\n\n--- stdout ---\n${stdout}\n--- stderr ---\n${stderr}\n`);
+    const fin = (t) => (shorten ? trimText(t, logRel, limits) : `${t}\n[long lines cut by team-kit; full output: ${logRel}]`);
+    process.stdout.write(JSON.stringify({ hookSpecificOutput: {
+      hookEventName: 'PostToolUse',
+      updatedToolOutput: { ...res, stdout: outA === stdout && !shorten ? stdout : fin(outA), stderr: errA === stderr && !shorten ? stderr : fin(errA) },
+    } }));
+  } catch { /* у разі збою Claude отримає вивід без змін */ }
+  process.exit(0);
+}
+
+/** pl quiet <команда…>: запускає команду, друкує скорочений вивід, повний — у .pipeline/logs/; код виходу той самий (для Gemini/Codex і вручну). */
+function cmdQuiet() {
+  const argv = process.argv.slice(3).filter((a, i) => !(i === 0 && a === '--'));
+  if (!argv.length) die('Usage: quiet <command…>   (runs it, prints only the important part, saves the full log)');
+  const root = findRoot(process.cwd()) ?? process.cwd();
+  const cmd = argv.join(' ');
+  const r = spawnSync(cmd, { shell: true, encoding: 'utf8', maxBuffer: 1 << 28 });
+  const out = `${r.stdout ?? ''}${r.stderr ? `\n${r.stderr}` : ''}`;
+  const logRel = saveFullLog(root, `quiet-${argv.slice(0, 3).join('-')}`, `$ ${cmd}\n\n${out}`);
+  process.stdout.write(`${trimText(out, logRel)}\n`);
+  if (r.error) die(r.error.message);
+  process.exit(r.status ?? 1);
+}
+
+/** Hook SessionStart: короткий стан поточної задачі в контекст — без зайвих викликів current/resume-info. */
+function cmdSessionContext() {
+  /** JSON події від Claude Code. */
+  let input = {};
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
+  try {
+    const root = findRoot(input.cwd || process.cwd());
+    if (!root) process.exit(0);
+    const tasks = readJson(tasksPath(root), { tasks: [] }).tasks ?? [];
+    const open = tasks.filter((t) => t.status === 'IN_PROGRESS' || t.status === 'BLOCKED').sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')));
+    /** Рядки контексту: коротко, бо вони йдуть у кожну сесію цього workspace. */
+    const lines = [`Team Kit workspace: ${path.basename(root)}. Engine: ${PL} (run \`who\` and \`rules\` as the commands say).`];
+    if (!open.length) lines.push('No open pipeline task.');
+    for (const t of open.slice(0, 3)) {
+      const gates = ['review.json', 'qa.json', 'verify.json'].map((f) => `${f.replace('.json', '')}=${verdictOf(root, t.id, f) ?? '-'}`).join(' ');
+      lines.push(`Open task ${t.id}: stage ${t.stage} ${t.status}${t.complexity ? `, complexity ${t.complexity}` : ''}${t.depth ? `, QA depth ${t.depth}` : ''}; services ${(t.services ?? []).join(',') || '-'}; ${gates}${t.note ? `; note: ${t.note}` : ''}. Spec: docs/specs/${t.id}.md`);
+    }
+    if (open.length > 3) lines.push(`(+${open.length - 3} more open: ${PL} status)`);
+    if (input.source === 'compact' && open.length) lines.push('Context was compacted: re-read only .pipeline/<id>/context.md and the spec when you need them, not the whole repo.');
+    process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: lines.join('\n') } }));
+  } catch { /* без контексту — теж нормально */ }
+  process.exit(0);
+}
+
 // ------------------------------------------------------ install / setup
+/** Hooks набору в ~/.claude/settings.json (лише Claude Code): подія, фільтр, підкоманда pipeline.mjs. */
+const KIT_HOOKS = [
+  { event: 'PreToolUse', matcher: 'Bash', arg: 'guard' },
+  { event: 'PreToolUse', arg: 'agent-guard', timeout: 15 },
+  { event: 'PostToolUse', matcher: 'Edit|Write|MultiEdit', arg: 'post-edit', timeout: 90 },
+  { event: 'PostToolUse', matcher: 'Bash', arg: 'bash-trim', timeout: 30 },
+  { event: 'SessionStart', arg: 'session-context', timeout: 15 },
+  { event: 'SubagentStop', matcher: '^team-', arg: 'reply-check', timeout: 15 },
+  { event: 'SubagentStop', arg: 'usage-hook', async: true, timeout: 30 },
+  { event: 'Stop', arg: 'usage-hook', async: true, timeout: 30 },
+];
+/** Чи цей запис settings.hooks — наш hook з підкомандою arg. */
+const isKitHook = (entry, arg) => { const j = JSON.stringify(entry); return j.includes('pipeline.mjs') && j.includes(`\\" ${arg}`); };
 function cmdInstallHook({ pos }) {
   const [file, mjs] = pos;
   if (!file || !mjs) die('Usage: install-hook <settings.json> <path/to/pipeline.mjs>');
   const settings = readJson(file, {});
   if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak.${Date.now()}`);
   settings.hooks ??= {};
-  settings.hooks.PreToolUse = (settings.hooks.PreToolUse ?? []).filter((e) => !JSON.stringify(e).includes('pipeline.mjs') || !JSON.stringify(e).includes(' guard'));
-  settings.hooks.PreToolUse.push({ matcher: 'Bash', hooks: [{ type: 'command', command: `node "${posix(mjs)}" guard` }] });
+  for (const h of KIT_HOOKS) { // старий запис цього hook прибираємо, новий додаємо — повторна установка безпечна
+    settings.hooks[h.event] = (settings.hooks[h.event] ?? []).filter((e) => !isKitHook(e, h.arg));
+    const cmd = { type: 'command', command: `node "${posix(mjs)}" ${h.arg}`, ...(h.async ? { async: true } : {}), ...(h.timeout ? { timeout: h.timeout } : {}) };
+    settings.hooks[h.event].push({ ...(h.matcher ? { matcher: h.matcher } : {}), hooks: [cmd] });
+  }
   settings.permissions ??= {};
   settings.permissions.allow ??= [];
   for (const a of SAFE_ALLOW) if (!settings.permissions.allow.includes(a)) settings.permissions.allow.push(a);
   writeJson(file, settings);
-  log(`✔ guard hook + safe permissions added to ${file}`);
+  log(`✔ hooks (${KIT_HOOKS.map((h) => `${h.event}:${h.arg}`).join(', ')}) + safe permissions added to ${file}`);
 }
 function cmdUninstallHook({ pos }) {
   const file = pos[0] ?? die('Usage: uninstall-hook <settings.json>');
   if (!fs.existsSync(file)) return;
   const settings = readJson(file, {});
   fs.copyFileSync(file, `${file}.bak.${Date.now()}`);
-  if (settings.hooks?.PreToolUse) {
-    settings.hooks.PreToolUse = settings.hooks.PreToolUse.filter((e) => !(JSON.stringify(e).includes('pipeline.mjs') && JSON.stringify(e).includes(' guard')));
-    if (!settings.hooks.PreToolUse.length) delete settings.hooks.PreToolUse;
-    if (!Object.keys(settings.hooks).length) delete settings.hooks;
+  for (const h of KIT_HOOKS) {
+    if (!settings.hooks?.[h.event]) continue;
+    settings.hooks[h.event] = settings.hooks[h.event].filter((e) => !isKitHook(e, h.arg));
+    if (!settings.hooks[h.event].length) delete settings.hooks[h.event];
   }
+  if (settings.hooks && !Object.keys(settings.hooks).length) delete settings.hooks;
   if (settings.permissions?.allow) settings.permissions.allow = settings.permissions.allow.filter((a) => !SAFE_ALLOW.includes(a));
   writeJson(file, settings);
   log(`✔ removed team-kit hook and permissions from ${file}`);
@@ -1966,7 +2587,7 @@ function cmdDoctor() {
   ok(gitOut(process.cwd(), ['--version']));
   const home = path.join(os.homedir(), '.claude');
   const settings = readJson(path.join(home, 'settings.json'), {});
-  JSON.stringify(settings.hooks ?? {}).includes('pipeline.mjs') ? ok('guard hook installed') : warn('guard hook not found in ~/.claude/settings.json — re-run install.sh');
+  for (const h of KIT_HOOKS) (settings.hooks?.[h.event] ?? []).some((e) => isKitHook(e, h.arg)) ? ok(`hook ${h.event}: ${h.arg}`) : warn(`hook ${h.event}: ${h.arg} not found in ~/.claude/settings.json — re-run install.sh`);
   const here = detectHost();
   ok(`host: ${here.host ?? 'unknown (поза CLI це нормально)'}`);
   // залишки DeepSeek/Kimi (раніше `pl provider`): ANTHROPIC_BASE_URL у налаштуваннях тихо перенаправляє запити не в Anthropic
@@ -2118,6 +2739,7 @@ function runRole({ root, ws, id, agent, host, prompt, model, timeoutSec, inline 
     ...(isQa ? [`- You have no browser tools of your own: use ONLY \`${PL} eyes …\`, \`mail …\` and \`compare …\` to see and use the app. Evidence must be files made by these commands. The time limit is enforced by them.`] : []),
     ...(READ_ONLY_ROLES.has(agent) ? ['- NEVER change application code: follow the WRITE limits in your instructions.'] : []),
     '- Do NOT run the `stamp` command and do not commit: the orchestrator does both after you finish.',
+    `- Long noisy commands (tests, builds, installs): run them as \`${PL} quiet <command>\` — it prints only the important part and saves the full log under .pipeline/logs/.`,
     '- Your final message must be the short reply described at the end of the instructions.',
     '',
     '---',
@@ -2176,7 +2798,15 @@ async function cmdRun({ pos, flags }) {
     return;
   }
   write({ state: 'running', pid: process.pid });
+  const t0 = Date.now();
+  /** Файли, змінені ще до запуску розробника: їх не зараховуємо йому як вихід за межі. */
+  const changedBefore = DEV_ROLES.has(agent) ? changedFilesAll(root, ws) : null;
   const r = runRole({ root, ws, id, agent, host, prompt, model, timeoutSec });
+  // журнал витрат (як hooks у Claude): час, успіх, токени Codex, якщо CLI їх надрукував
+  try {
+    const raw = r.logFile && fs.existsSync(r.logFile) ? fs.readFileSync(r.logFile, 'utf8') : '';
+    appendUsageEvent(root, id, { agent, host, model, ms: Date.now() - t0, ok: r.ok, ...(r.ok ? {} : { reason: r.reason }), ...(host === 'codex' && codexTokens(raw) ? { totalTokens: codexTokens(raw) } : {}) });
+  } catch { /* журнал не критичний */ }
   if (!r.ok) {
     write({ state: 'failed', exit: 6, reason: r.reason, finishedAt: now() });
     console.log(`RUN_FAILED: ${r.reason}${r.detail ? ` — ${r.detail}` : ''}\nLog: ${path.relative(root, r.logFile)}`);
@@ -2184,6 +2814,19 @@ async function cmdRun({ pos, flags }) {
   }
   write({ state: 'done', exit: 0, finishedAt: now() });
   log(`RUN_DONE ${agent} (хост ${host}, модель ${model ?? 'за замовчуванням CLI'})\n${r.text.split('\n').slice(0, 40).join('\n')}`);
+  // аналог hook post-edit для Gemini/Codex: перевіряємо змінені файли сервісу розробника одразу після його запуску
+  const svcName = DEV_ROLES.has(agent) ? /Service:\s*([\w.-]+)/.exec(prompt)?.[1] : null;
+  if (svcName && ws.services.some((s) => s.name === svcName)) {
+    const problems = changedFilesIn(root, getService(ws, svcName).path).flatMap((rel) => { try { return postEditChecks(root, ws, rel).problems; } catch { return []; } });
+    if (problems.length) log(`POST_CHECKS_FAILED (${svcName}): call ${agent} again with these lines before the review:\n${problemsText(problems)}`);
+  }
+  // аналог hooks agent-guard і reply-check: межі запису розробника та формат відповіді ролі
+  if (changedBefore) {
+    const outside = [...changedFilesAll(root, ws)].filter((f) => !changedBefore.has(f)).map((f) => writeScopeProblem(root, ws, agent, f)).filter(Boolean);
+    if (outside.length) log(`SCOPE_VIOLATION: ${agent} changed files outside its scope — show the user git diff and ask what to keep:\n${outside.slice(0, POST_EDIT_MAX_LINES).join('\n')}`);
+  }
+  const badReply = replyProblems(agent, r.text);
+  if (badReply.length) log(`REPLY_FORMAT: ${badReply.join('; ')} — read the role's report under .pipeline/${id}/ instead of guessing`);
 }
 
 /** pl run-wait <agent> [<task-id>] [--max сек]: чекає завершення фонової ролі. Код виходу: 0 готово, 6 збій, 10 ще працює (виклич ще раз). */
@@ -2343,7 +2986,7 @@ function cmdTemplate({ pos }) {
 
 const HELP = `Claude Team Kit — ${PL} <command>
 
-  rules                          print the orchestrator rules
+  rules [feature|resume|direct|pretest|all]   print the orchestrator rules (a profile prints only what that command needs; all = everything)
   conventions                    print coding conventions (comment language etc.) for agents
   detect [--json]                scan folders: services, types, repos/submodules, checks, ports, links between projects
   services [--type t] [--json]   list workspace services with their links (uses / used by)
@@ -2385,16 +3028,56 @@ const HELP = `Claude Team Kit — ${PL} <command>
   mark <id> design=yes|no|done   task needs a designer (yes), does not (no), design delivered and checked (done)
   scaffold | doctor              set up / check the workspace
   template <workspace|spec|playwright|layout|mobile-flow|testing-guide>
+  remote [--name N] [--allow-sleep] [claude remote-control flags]   a Claude Code session you drive from the phone (macOS: keeps the Mac awake)
+  stats [<id>|--all] [--json]    token usage per agent from .pipeline/<id>/events.jsonl (who costs the most)
+  check-files <file..> | --service s   prettier/eslint --fix + comment check on files (the same as the post-edit hook)
   guard                          PreToolUse hook (reads JSON on stdin)
+  post-edit | usage-hook         PostToolUse / SubagentStop+Stop hooks (Claude Code; read JSON on stdin)
+  quiet <command…>               run a noisy command (tests, build, install): print only the important part, full log in .pipeline/logs/
+  bash-trim | session-context    PostToolUse(Bash) / SessionStart hooks: shorten long test/build output, inject the open task's state
+  agent-guard | reply-check      PreToolUse / SubagentStop hooks for team-* roles: write scope, tool-call limit, repeated commands, reply format
   install-hook | uninstall-hook      used by install.sh / uninstall.sh
   install-memory | uninstall-memory  add/remove the language block in ~/.claude/CLAUDE.md`;
 
+/** Що пропускає кожен профіль правил (розділи «## …» і стадії «stage:N»); решта друкується. */
+const RULES_SKIP = {
+  feature: ['Direct commands', 'Switching AI'],
+  resume: ['Direct commands'],
+  direct: ['Links between projects', 'Switching AI', 'stage:1', 'stage:2', 'stage:6'],
+};
+/** Рядки розділу Host, потрібні лише Gemini/Codex: у Claude Code їх не друкуємо. */
+const NON_CLAUDE_HOST_LINES = [/^\s*- \*\*Gemini \/ Codex\*\*/, /^- \*\*No shell but an MCP tool/, /^- \*\*Shell discipline in Gemini/];
+
+/** Текст правил оркестратора для профілю: feature | resume | direct | pretest | all (повний, як раніше). */
+function rulesText(profile, host, lang) {
+  const full = fs.readFileSync(path.join(KIT_DIR, 'PIPELINE.md'), 'utf8').replaceAll('{{REPLY_LANGUAGE}}', `${lang.name} (${lang.native})`);
+  if (!profile || profile === 'all') return full;
+  if (!RULES_SKIP[profile] && profile !== 'pretest') die(`Unknown rules profile "${profile}": feature | resume | direct | pretest | all`);
+  /** Розділи файлу: перший — вступ, далі «## …». */
+  const sections = full.split(/\n(?=## )/);
+  const title = (sec) => sec.split('\n')[0].replace(/^## /, '');
+  /** Стадія → її частина розділу Stages. */
+  const stageParts = (sec) => sec.split(/\n(?=\*\*\d)/).map((part) => ({ part, key: /^\*\*(\d(\+\d)?)\./.exec(part)?.[1] ?? null }));
+  const forHost = (sec) => (host === 'claude' ? sec.split('\n').filter((l) => !NON_CLAUDE_HOST_LINES.some((re) => re.test(l))).join('\n') : sec);
+  if (profile === 'pretest') {
+    const hostSec = sections.find((sec) => title(sec).startsWith('Host'));
+    const stage3 = sections.flatMap(stageParts).find((x) => x.key === '3')?.part ?? ''; // стадії «**N.» можуть стояти в різних розділах
+    return `${forHost(hostSec)}\n\n## Stages (only the Pretester)\n${stage3}\n`;
+  }
+  const skip = RULES_SKIP[profile];
+  const out = sections.filter((sec) => !skip.some((n) => !n.startsWith('stage:') && title(sec).startsWith(n))).map((sec) => {
+    if (title(sec).startsWith('Host')) return forHost(sec);
+    return stageParts(sec).filter((x) => !x.key || !skip.includes(`stage:${x.key}`)).map((x) => x.part).join('\n');
+  });
+  return `${out.join('\n')}\n\n(Rules profile "${profile}": omitted ${skip.map((n) => n.replace('stage:', 'stage ')).join(', ')}${host === 'claude' ? ', Gemini/Codex-only lines' : ''}. Need one of them? \`${PL} rules all\`.)\n`;
+}
+
 const COMMANDS = {
-  rules: () => {
+  rules: ({ pos, flags }) => {
     const root = findRoot(process.cwd());
     const ws = root ? readJson(path.join(root, MANIFEST_REL), {}) : {};
     const lang = LANGUAGES[ws.conventions?.replyLanguage ?? 'uk'] ?? LANGUAGES.uk;
-    process.stdout.write(fs.readFileSync(path.join(KIT_DIR, 'PIPELINE.md'), 'utf8').replaceAll('{{REPLY_LANGUAGE}}', `${lang.name} (${lang.native})`));
+    process.stdout.write(rulesText(pos[0], detectHost(flags.host).host, lang));
   },
   detect: cmdDetect, conventions: cmdConventions, current: cmdCurrent, add: cmdAdd, stamp: cmdStamp, coverage: cmdCoverage,
   playbook: ({ pos }) => process.stdout.write(fs.readFileSync(path.join(KIT_DIR, pos[0] === 'design' ? 'DESIGN_PLAYBOOK.md' : 'QA_PLAYBOOK.md'), 'utf8')), comments: cmdComments, sim: cmdSim, screen: cmdScreen,
@@ -2402,6 +3085,10 @@ const COMMANDS = {
   commit: cmdCommit, rollback: cmdRollback, deploy: cmdDeploy, status: cmdStatus, scaffold: cmdScaffold,
   review: cmdReview, waive: cmdWaive, eyes: cmdEyes, mail: cmdMail, compare: cmdCompare, 'design-shot': cmdDesignShot, model: cmdModel, 'resume-info': cmdResumeInfo, duo: cmdDuo, who: cmdWho, run: cmdRun, 'run-wait': cmdRunWait, pretest: cmdPretest, adapt: cmdAdapt, setup: cmdSetup, doctor: cmdDoctor, template: cmdTemplate, guard: cmdGuard,
   'install-hook': cmdInstallHook, 'uninstall-hook': cmdUninstallHook,
+  'post-edit': cmdPostEdit, 'usage-hook': cmdUsageHook, 'agent-guard': cmdAgentGuard, 'reply-check': cmdReplyCheck,
+  'bash-trim': cmdBashTrim, 'session-context': cmdSessionContext, quiet: cmdQuiet, 'check-files': cmdCheckFiles, stats: cmdStats,
+  // сесія для керування з телефона (Remote Control); інтерактивний термінал зберігаємо
+  remote: () => process.exit(spawnSync(process.execPath, [path.join(KIT_DIR, 'remote.mjs'), ...process.argv.slice(3)], { stdio: 'inherit' }).status ?? 1),
   'install-memory': cmdInstallMemory, 'uninstall-memory': cmdUninstallMemory,
   help: () => log(HELP),
 };
