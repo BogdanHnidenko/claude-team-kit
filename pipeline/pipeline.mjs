@@ -2170,11 +2170,137 @@ function cmdStats({ pos, flags }) {
   log('share = weighted tokens (cache read ×0.1, cache write ×1.25, output ×5; model price not included); "other" = Codex total tokens. Gemini runs are logged without tokens.');
 }
 
+// ------------------------------- hooks: межі запису, ліміт викликів, формат відповіді субагента
+/** Інструменти, що пишуть файли: для них перевіряємо межі запису ролі. */
+const WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+/** Ліміт викликів інструментів за один запуск ролі (перевизначається в workspace.json → pipeline.maxToolCalls.<роль>). */
+const TOOL_CALL_LIMITS = { 'team-scout': 60, 'team-reviewer': 80, 'team-designer': 200, 'team-backend': 250, 'team-frontend': 250, 'team-mobile': 250, 'team-qa': 400, 'team-qa-mobile': 400 };
+/** Формат фінальної відповіді ролей (з agents/*.md): чи потрібен рядок STATUS і скільки рядків максимум. */
+const REPLY_RULES = {
+  'team-backend': { status: true, max: 15 }, 'team-frontend': { status: true, max: 15 }, 'team-mobile': { status: true, max: 15 },
+  'team-designer': { status: true, max: 12 }, 'team-qa': { status: true, max: 12 }, 'team-qa-mobile': { status: true, max: 12 },
+  'team-reviewer': { status: false, max: 6 }, 'team-scout': { status: true, max: 5 },
+};
+/** Запас понад ліміт рядків, щоб не чіплятися до 16-го рядка замість 15. */
+const REPLY_SLACK = 4;
+/** Скільки разів розробник може запустити ту саму команду, не змінивши жодного файлу. */
+const SAME_CMD_LIMIT = 2;
+
+/** Чи може роль agent писати файл rel (шлях від кореня workspace). Повертає null — можна, або текст причини відмови. */
+function writeScopeProblem(root, ws, agent, rel) {
+  if (rel.startsWith('../') || path.isAbsolute(rel)) return null; // поза workspace (тимчасові файли) — не наша зона
+  const under = (p) => p && (rel === cleanPath(p) || rel.startsWith(`${cleanPath(p)}/`));
+  // службові файли пайплайна змінює лише рушій
+  if (/^\.pipeline\/(workspace\.json|tasks\.json|[^/]+\/state\.json)$/.test(rel)) return `${rel} is managed by the pipeline engine — use ${PL} commands, never edit it`;
+  if (rel.startsWith('.pipeline/')) return null; // звіти й робочі файли ролей
+  if (agent === 'team-designer') return under('docs/design') ? null : 'the designer writes only docs/design/ and .pipeline/<id>/';
+  if (agent === 'team-qa') return under(ws.e2e?.path) ? null : `the web tester writes only .pipeline/<id>/ and ${ws.e2e?.path ?? 'the e2e folder'}`;
+  if (agent === 'team-qa-mobile') return under(ws.e2eMobile?.path) ? null : `the mobile tester writes only .pipeline/<id>/ and ${ws.e2eMobile?.path ?? 'the e2eMobile folder'}`;
+  if (agent === 'team-scout' || agent === 'team-reviewer') return `${agent} is read-only: it writes only its report under .pipeline/<id>/`;
+  if (!DEV_ROLES.has(agent)) return null;
+  if (agent === 'team-backend' && under(ws.contracts?.path)) return null; // контракт свого сервісу, коли спека це вимагає
+  const owner = ownerOf(ws, rel);
+  if (owner.agent !== agent) return `${rel} belongs to ${owner.agent}${owner.service ? ` (service ${owner.service})` : ''}, not to you. Reply STATUS: BLOCKED and say what is needed there`;
+  // якщо є відкрита задача — лише її сервіси
+  const id = usageTaskId(root);
+  const st = id !== 'adhoc' && fs.existsSync(statePath(root, id)) ? readJson(statePath(root, id), {}) : null;
+  if (st?.services?.length && owner.service && !st.services.includes(owner.service)) return `service ${owner.service} is not part of task ${id} (${st.services.join(', ')}). Reply STATUS: BLOCKED; the orchestrator adds it with "${PL} add"`;
+  return null;
+}
+
+/** Відповідь hook PreToolUse: заборона з поясненням для агента або додатковий контекст. */
+function preToolOutput(decision, text) {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...(decision ? { permissionDecision: decision, permissionDecisionReason: text } : { additionalContext: text }) } }));
+  process.exit(0);
+}
+
+/** Hook PreToolUse для ролей набору (team-*): ліміт викликів, однакові команди поспіль, межі запису. */
+function cmdAgentGuard() {
+  /** JSON події від Claude Code. */
+  let input = {};
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
+  const agent = String(input.agent_type ?? '');
+  if (!MODEL_MATRIX[agent]) process.exit(0); // оркестратор і чужі агенти — без обмежень
+  const root = findRoot(input.cwd || process.cwd());
+  if (!root) process.exit(0);
+  const ws = readJson(path.join(root, MANIFEST_REL), null);
+  if (!ws?.services) process.exit(0);
+  const tool = String(input.tool_name ?? '');
+  /** Лічильники цього запуску ролі (за agent_id). */
+  const dir = path.join(root, '.pipeline', '.agents');
+  const file = path.join(dir, `${String(input.agent_id ?? 'unknown').replace(/[^\w.-]/g, '_')}.json`);
+  const st = readJson(file, { agent, calls: 0, sinceEdit: {}, warned: false });
+  st.calls++;
+  const limit = Number(ws.pipeline?.maxToolCalls?.[agent] ?? TOOL_CALL_LIMITS[agent]);
+  /** Рішення, яке повернемо після збереження лічильників. */
+  let out = null;
+  if (st.calls > limit) {
+    out = ['deny', `Tool-call limit for ${agent} reached (${limit}). Stop now: do not call more tools. Reply with STATUS: BLOCKED, what is done, what is left and why it took so long.`];
+  } else if (tool === 'Bash' && DEV_ROLES.has(agent)) { // тестувальники й дизайнер законно повторюють ті самі команди (eyes, design-shot)
+    const cmd = String(input.tool_input?.command ?? '').trim().replace(/\s+/g, ' ');
+    st.sinceEdit[cmd] = (st.sinceEdit[cmd] ?? 0) + 1;
+    if (st.sinceEdit[cmd] > SAME_CMD_LIMIT) out = ['deny', `You already ran this exact command ${SAME_CMD_LIMIT} times without changing any file. Repeating it will not help: fix the cause, try a different approach, or reply STATUS: BLOCKED with the error text.`];
+  } else if (WRITE_TOOLS.has(tool)) {
+    const target = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
+    const problem = target ? writeScopeProblem(root, ws, agent, cleanPath(path.relative(root, path.resolve(input.cwd || root, target)))) : null;
+    if (problem) out = ['deny', `Write blocked by team-kit scope: ${problem}.`];
+    else st.sinceEdit = {}; // файл змінено — повтор команди знову має сенс
+  }
+  if (!out && !st.warned && st.calls >= Math.floor(limit * 0.8)) {
+    st.warned = true;
+    out = [null, `Note: ${st.calls} of ${limit} tool calls used for this ${agent} run. Wrap up: finish the essential part and reply.`];
+  }
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(st));
+    for (const f of fs.readdirSync(dir)) { const p = path.join(dir, f); if (Date.now() - fs.statSync(p).mtimeMs > 3 * 864e5) fs.rmSync(p, { force: true }); } // старі лічильники
+  } catch { /* лічильник не критичний */ }
+  if (out) preToolOutput(out[0], out[1]);
+  process.exit(0);
+}
+
+/** Що не так із фінальною відповіддю ролі: порожній список — усе гаразд. */
+function replyProblems(agent, text) {
+  const rule = REPLY_RULES[agent];
+  if (!rule) return [];
+  /** Значущі рядки відповіді (без порожніх і рамок блоку коду). */
+  const lines = String(text ?? '').split('\n').filter((l) => l.trim() && !/^\s*```/.test(l));
+  const problems = [];
+  if (!lines.length) problems.push('the final reply is empty');
+  if (rule.status && !/^\W*STATUS:\s*\**\s*(DONE|BLOCKED|QUESTIONS)\b/m.test(text ?? '')) problems.push('there is no "STATUS: DONE | BLOCKED | QUESTIONS" line');
+  if (lines.length > rule.max + REPLY_SLACK) problems.push(`it has ${lines.length} lines, the limit is ${rule.max}: move details into your report file under .pipeline/<id>/`);
+  return problems;
+}
+
+/** Hook SubagentStop (ролі team-*): якщо відповідь не за форматом — роль один раз переписує її сама. */
+function cmdReplyCheck() {
+  /** JSON події від Claude Code. */
+  let input = {};
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { process.exit(0); }
+  if (input.stop_hook_active) process.exit(0); // вже переписувала — більше не тримаємо, щоб не зациклити
+  const agent = String(input.agent_type ?? '');
+  if (!REPLY_RULES[agent] || !findRoot(input.cwd || process.cwd())) process.exit(0);
+  const problems = replyProblems(agent, input.last_assistant_message);
+  if (!problems.length) process.exit(0);
+  process.stdout.write(JSON.stringify({ decision: 'block', reason: `Your final reply does not follow the ${agent} reply format: ${problems.join('; ')}. Do not redo the work. Write ONLY the final reply again, in the format from the end of your instructions.` }));
+  process.exit(0);
+}
+
+/** Змінені файли в усіх сервісах workspace (для перевірки меж запису після ролі в Gemini/Codex). */
+function changedFilesAll(root, ws) {
+  /** Унікальні шляхи (кілька сервісів можуть жити в одному репозиторії). */
+  const seen = new Set();
+  for (const s of ws.services) for (const f of changedFilesIn(root, s.path)) seen.add(f);
+  return seen;
+}
+
 // ------------------------------------------------------ install / setup
 /** Hooks набору в ~/.claude/settings.json (лише Claude Code): подія, фільтр, підкоманда pipeline.mjs. */
 const KIT_HOOKS = [
   { event: 'PreToolUse', matcher: 'Bash', arg: 'guard' },
+  { event: 'PreToolUse', arg: 'agent-guard', timeout: 15 },
   { event: 'PostToolUse', matcher: 'Edit|Write|MultiEdit', arg: 'post-edit', timeout: 90 },
+  { event: 'SubagentStop', matcher: '^team-', arg: 'reply-check', timeout: 15 },
   { event: 'SubagentStop', arg: 'usage-hook', async: true, timeout: 30 },
   { event: 'Stop', arg: 'usage-hook', async: true, timeout: 30 },
 ];
@@ -2491,6 +2617,8 @@ async function cmdRun({ pos, flags }) {
   }
   write({ state: 'running', pid: process.pid });
   const t0 = Date.now();
+  /** Файли, змінені ще до запуску розробника: їх не зараховуємо йому як вихід за межі. */
+  const changedBefore = DEV_ROLES.has(agent) ? changedFilesAll(root, ws) : null;
   const r = runRole({ root, ws, id, agent, host, prompt, model, timeoutSec });
   // журнал витрат (як hooks у Claude): час, успіх, токени Codex, якщо CLI їх надрукував
   try {
@@ -2510,6 +2638,13 @@ async function cmdRun({ pos, flags }) {
     const problems = changedFilesIn(root, getService(ws, svcName).path).flatMap((rel) => { try { return postEditChecks(root, ws, rel).problems; } catch { return []; } });
     if (problems.length) log(`POST_CHECKS_FAILED (${svcName}): call ${agent} again with these lines before the review:\n${problemsText(problems)}`);
   }
+  // аналог hooks agent-guard і reply-check: межі запису розробника та формат відповіді ролі
+  if (changedBefore) {
+    const outside = [...changedFilesAll(root, ws)].filter((f) => !changedBefore.has(f)).map((f) => writeScopeProblem(root, ws, agent, f)).filter(Boolean);
+    if (outside.length) log(`SCOPE_VIOLATION: ${agent} changed files outside its scope — show the user git diff and ask what to keep:\n${outside.slice(0, POST_EDIT_MAX_LINES).join('\n')}`);
+  }
+  const badReply = replyProblems(agent, r.text);
+  if (badReply.length) log(`REPLY_FORMAT: ${badReply.join('; ')} — read the role's report under .pipeline/${id}/ instead of guessing`);
 }
 
 /** pl run-wait <agent> [<task-id>] [--max сек]: чекає завершення фонової ролі. Код виходу: 0 готово, 6 збій, 10 ще працює (виклич ще раз). */
@@ -2716,6 +2851,7 @@ const HELP = `Claude Team Kit — ${PL} <command>
   check-files <file..> | --service s   prettier/eslint --fix + comment check on files (the same as the post-edit hook)
   guard                          PreToolUse hook (reads JSON on stdin)
   post-edit | usage-hook         PostToolUse / SubagentStop+Stop hooks (Claude Code; read JSON on stdin)
+  agent-guard | reply-check      PreToolUse / SubagentStop hooks for team-* roles: write scope, tool-call limit, repeated commands, reply format
   install-hook | uninstall-hook      used by install.sh / uninstall.sh
   install-memory | uninstall-memory  add/remove the language block in ~/.claude/CLAUDE.md`;
 
@@ -2732,7 +2868,7 @@ const COMMANDS = {
   commit: cmdCommit, rollback: cmdRollback, deploy: cmdDeploy, status: cmdStatus, scaffold: cmdScaffold,
   review: cmdReview, waive: cmdWaive, eyes: cmdEyes, mail: cmdMail, compare: cmdCompare, 'design-shot': cmdDesignShot, model: cmdModel, 'resume-info': cmdResumeInfo, duo: cmdDuo, who: cmdWho, run: cmdRun, 'run-wait': cmdRunWait, pretest: cmdPretest, adapt: cmdAdapt, setup: cmdSetup, doctor: cmdDoctor, template: cmdTemplate, guard: cmdGuard,
   'install-hook': cmdInstallHook, 'uninstall-hook': cmdUninstallHook,
-  'post-edit': cmdPostEdit, 'usage-hook': cmdUsageHook, 'check-files': cmdCheckFiles, stats: cmdStats,
+  'post-edit': cmdPostEdit, 'usage-hook': cmdUsageHook, 'agent-guard': cmdAgentGuard, 'reply-check': cmdReplyCheck, 'check-files': cmdCheckFiles, stats: cmdStats,
   // сесія для керування з телефона (Remote Control); інтерактивний термінал зберігаємо
   remote: () => process.exit(spawnSync(process.execPath, [path.join(KIT_DIR, 'remote.mjs'), ...process.argv.slice(3)], { stdio: 'inherit' }).status ?? 1),
   'install-memory': cmdInstallMemory, 'uninstall-memory': cmdUninstallMemory,
