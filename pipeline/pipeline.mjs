@@ -2385,6 +2385,7 @@ const HELP = `Claude Team Kit — ${PL} <command>
   mark <id> design=yes|no|done   task needs a designer (yes), does not (no), design delivered and checked (done)
   scaffold | doctor              set up / check the workspace
   template <workspace|spec|playwright|layout|mobile-flow|testing-guide>
+  remote [--name N] [--allow-sleep] [claude remote-control flags]   a Claude Code session you drive from the phone (macOS: keeps the Mac awake)
   guard                          PreToolUse hook (reads JSON on stdin)
   install-hook | uninstall-hook      used by install.sh / uninstall.sh
   install-memory | uninstall-memory  add/remove the language block in ~/.claude/CLAUDE.md`;
@@ -2402,6 +2403,8 @@ const COMMANDS = {
   commit: cmdCommit, rollback: cmdRollback, deploy: cmdDeploy, status: cmdStatus, scaffold: cmdScaffold,
   review: cmdReview, waive: cmdWaive, eyes: cmdEyes, mail: cmdMail, compare: cmdCompare, 'design-shot': cmdDesignShot, model: cmdModel, 'resume-info': cmdResumeInfo, duo: cmdDuo, who: cmdWho, run: cmdRun, 'run-wait': cmdRunWait, pretest: cmdPretest, adapt: cmdAdapt, setup: cmdSetup, doctor: cmdDoctor, template: cmdTemplate, guard: cmdGuard,
   'install-hook': cmdInstallHook, 'uninstall-hook': cmdUninstallHook,
+  // сесія для керування з телефона (Remote Control); інтерактивний термінал зберігаємо
+  remote: () => process.exit(spawnSync(process.execPath, [path.join(KIT_DIR, 'remote.mjs'), ...process.argv.slice(3)], { stdio: 'inherit' }).status ?? 1),
   'install-memory': cmdInstallMemory, 'uninstall-memory': cmdUninstallMemory,
   help: () => log(HELP),
 };
