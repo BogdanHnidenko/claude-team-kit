@@ -80,7 +80,7 @@ Command cheat-sheet (`pl` = `node ~/.claude/pipeline/pipeline.mjs`; all take `--
 Targets: web `testid:send`, `text:Save`, `role:button:Save`, `label:Email`, `placeholder:…`, `css:…`, or just the word (tries testid → button → link → label → text). Mobile `id:send` (testID), `text:Save`, `point:50%,80%`, or the word. Use the spec's testIDs first, then what `look` shows.
 Errors do not stop you: a failed click is information (the element is missing or covered), record it.
 
-### Shell rules (mandatory for every tester, critical on Gemini/ChatGPT)
+### Shell rules (mandatory for every tester)
 External CLIs run a command monitor that **rejects** any command with unquoted shell operators, even if the program itself is allowed. In headless mode there is nobody to approve, so the run just fails.
 - **One simple command per call.** No `|`, `&&`, `||`, `;`, `>`, `>>`, `<`, `$(…)`, backticks, `&`. No `cd dir && …` (you start in the workspace root), no shell variables.
 - Save output with the command's own flag (`pl eyes text --out name`, `pl eyes look name`); write files with your file tool, not `echo … > file`; read with `cat <file>` alone.

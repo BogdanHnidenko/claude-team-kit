@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Видаляє Claude Team Kit із ~/.claude (і команди-скіли для Gemini/Codex). Файли проєктів (.pipeline/, специфікації) не чіпає.
+# Видаляє Claude Team Kit із ~/.claude. Файли проєктів (.pipeline/, специфікації) не чіпає.
 #   bash uninstall.sh            видалити
 #   bash uninstall.sh --dry-run  лише показати, що буде видалено
 set -euo pipefail
@@ -20,14 +20,13 @@ for old in agents/team-qa-ext.md commands/qa-provider.md commands/audit.md team-
 for d in "$KIT"/skills/*/; do [ -d "$d" ] && rm_ "$DEST/skills/$(basename "$d")"; done
 
 if [ "$DRY" = "1" ]; then
-  echo "  буде прибрано: хук і блок правил у $DEST/settings.json та $DEST/CLAUDE.md, команди-скіли Gemini/Codex, $DEST/pipeline"
+  echo "  буде прибрано: хук і блок правил у $DEST/settings.json та $DEST/CLAUDE.md, $DEST/pipeline"
   echo "(dry-run: нічого не змінено)"; exit 0
 fi
 
 if [ -f "$DEST/pipeline/pipeline.mjs" ]; then
   node "$DEST/pipeline/pipeline.mjs" uninstall-hook "$DEST/settings.json" || true
   node "$DEST/pipeline/pipeline.mjs" uninstall-memory "$DEST/CLAUDE.md" || true
-  node "$DEST/pipeline/pipeline.mjs" adapt --host gemini,codex --remove || true
 fi
 rm -rf "$DEST/pipeline" "$DEST/.team-kit.json"
 echo "✔ Claude Team Kit removed from $DEST"

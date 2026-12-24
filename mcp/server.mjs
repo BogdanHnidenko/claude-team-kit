@@ -1,5 +1,5 @@
 // MCP-сервер Claude Team Kit (stdio, без залежностей).
-// Дає будь-якому клієнтові (Claude Code, Codex, Gemini…): інструменти встановлення й роботи з рушієм pipeline,
+// Для Claude Code: інструменти встановлення й роботи з рушієм pipeline,
 // ролі агентів як ресурси, команди набору як MCP-промпти (у Claude Code це /mcp__team-kit__feature тощо).
 import fs from 'node:fs';
 import os from 'node:os';
@@ -41,7 +41,7 @@ const engine = () => (fs.existsSync(path.join(DEST, 'pipeline', 'pipeline.mjs'))
 
 const TOOLS = [
   { name: 'team_kit_status', description: 'Показує, чи встановлено Claude Team Kit у цьому середовищі, яка версія й які агенти.', inputSchema: { type: 'object', properties: {} } },
-  { name: 'team_kit_install', description: 'Встановлює (або оновлює) агентів, команди, скіли й рушій pipeline у це середовище: ~/.claude, а для Codex і Gemini ще й ~/.agents/skills та ~/.gemini/…. Безпечно запускати повторно. Після першої установки перезапусти сесію, щоб клієнт підхопив агентів.', inputSchema: { type: 'object', properties: { hosts: { type: 'string', description: 'auto (за замовчуванням) або список claude,gemini,codex' }, link: { type: 'boolean', description: 'символічні посилання замість копій (лише для локального клону)' } } } },
+  { name: 'team_kit_install', description: 'Встановлює (або оновлює) агентів, команди, скіли й рушій pipeline у ~/.claude. Безпечно запускати повторно. Після першої установки перезапусти сесію, щоб клієнт підхопив агентів.', inputSchema: { type: 'object', properties: { link: { type: 'boolean', description: 'символічні посилання замість копій (лише для локального клону)' } } } },
   { name: 'team_kit_uninstall', description: 'Видаляє агентів, команди, скіли й рушій набору з цього середовища. Файли проєктів (.pipeline/, специфікації) не чіпає.', inputSchema: { type: 'object', properties: { dryRun: { type: 'boolean', description: 'лише показати, що буде видалено' } } } },
   { name: 'team_kit_pipeline', description: 'Запускає рушій pipeline (той самий, що `node ~/.claude/pipeline/pipeline.mjs <args>`) у папці проєкту: who, status, mark, stamp, run, pretest, verify, commit тощо. Працює й без установки.', inputSchema: { type: 'object', properties: { args: { type: 'array', items: { type: 'string' }, description: 'аргументи рушія, напр. ["status"] або ["who"]' }, cwd: { type: 'string', description: 'абсолютний шлях до кореня проєкту' } }, required: ['args', 'cwd'] } },
   { name: 'team_kit_agent', description: 'Повертає інструкції ролі агента (team-backend, team-frontend, team-mobile, team-designer, team-reviewer, team-qa, team-qa-mobile, team-scout). Для середовищ без підтримки субагентів: виконай роль за цим текстом.', inputSchema: { type: 'object', properties: { name: { type: 'string', enum: names('agents') } }, required: ['name'] } },
@@ -53,8 +53,9 @@ const text = (s, isError = false) => ({ content: [{ type: 'text', text: s }], ..
 function callTool(name, a = {}) {
   if (name === 'team_kit_status') return text(JSON.stringify(status(), null, 2));
   if (name === 'team_kit_install') {
-    const r = runCli(['install', '--quiet', ...(a.hosts ? ['--host', String(a.hosts)] : []), ...(a.link ? ['--link'] : [])]);
-    return text(`${r.out}\n\nПерезапусти сесію (Claude Code / Codex), щоб підхопити агентів і команди.`, r.code !== 0);
+    if (a.hosts !== undefined) return text('Only Claude Code is supported; hosts is no longer accepted.', true);
+    const r = runCli(['install', '--quiet', ...(a.link ? ['--link'] : [])]);
+    return text(`${r.out}\n\nПерезапусти сесію (Claude Code), щоб підхопити агентів і команди.`, r.code !== 0);
   }
   if (name === 'team_kit_uninstall') { const r = runCli(['uninstall', ...(a.dryRun ? ['--dry-run'] : [])]); return text(r.out, r.code !== 0); }
   if (name === 'team_kit_pipeline') {

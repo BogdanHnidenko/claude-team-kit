@@ -664,20 +664,12 @@ function cmdStatus() {
 
 // ------------------------------------------------- ШІ-хост: визначення, моделі за складністю
 /** ШІ-середовища, у яких працює набір. Ролі й команди в усіх однакові, відрізняється лише спосіб виклику (PIPELINE.md → Host). */
-const HOSTS = {
-  claude: { label: 'Claude Code', bin: 'claude', env: ['CLAUDECODE', 'CLAUDE_CODE', 'CLAUDE_CODE_ENTRYPOINT'] },
-  gemini: { label: 'Gemini (Antigravity agy)', bin: 'agy', env: ['GEMINI_CLI', 'ANTIGRAVITY_AGENT', 'ANTIGRAVITY_PROJECT_ID'] },
-  codex: { label: 'Codex (ChatGPT)', bin: 'codex', env: ['CODEX_THREAD_ID', 'CODEX_SANDBOX', 'CODEX_CI'] },
-};
-/** Визначає ШІ, у якому виконується команда: --host, змінна TEAM_KIT_HOST, інакше ознаки в оточенні (їх виставляє сам CLI). */
+const HOSTS = { claude: { label: 'Claude Code', bin: 'claude', env: ['CLAUDECODE', 'CLAUDE_CODE', 'CLAUDE_CODE_ENTRYPOINT'] } };
 function detectHost(flagHost) {
   const forced = String(flagHost ?? process.env.TEAM_KIT_HOST ?? '').toLowerCase();
-  if (forced) {
-    if (!HOSTS[forced]) die(`Невідомий хост "${forced}": ${Object.keys(HOSTS).join(' | ')}`);
-    return { host: forced, via: flagHost ? '--host' : 'TEAM_KIT_HOST', all: [forced] };
-  }
-  const seen = Object.entries(HOSTS).filter(([, d]) => d.env.some((k) => process.env[k])).map(([h]) => h);
-  return { host: seen[0] ?? null, via: seen[0] ? HOSTS[seen[0]].env.find((k) => process.env[k]) : null, all: seen };
+  if (forced && forced !== 'claude') die(`Only Claude Code is supported; unsupported host: ${forced}`);
+  const via = HOSTS.claude.env.find((key) => process.env[key]);
+  return { host: forced || (via ? 'claude' : null), via: forced ? 'explicit' : via, all: via || forced ? ['claude'] : [] };
 }
 /** Рівні моделей: fast — дешева й швидка, std — основна робоча, deep — найсильніша (для складного й критичного). */
 const MODEL_MATRIX = {
@@ -691,33 +683,16 @@ const MODEL_MATRIX = {
   'team-qa-mobile': { S: 'std', M: 'std', L: 'std' },
 };
 /** Назви моделей за замовчуванням для кожного ШІ. null = не передавати --model (CLI візьме свою модель). Змінюється без правки коду: див. tierModel. */
-const TIER_DEFAULTS = {
-  claude: { fast: 'haiku', std: 'sonnet', deep: 'opus' },
-  gemini: { fast: 'gemini-4-hydrogen-medium', std: 'gemini-4-hydrogen-high', deep: 'gemini-4-neon-high' },
-  codex: { fast: null, std: null, deep: null },
-};
-/** Модель для рівня на хості: workspace.json → models.<хост>.<рівень>, потім ~/.claude/team-kit-models.json, потім значення за замовчуванням. */
+const TIER_DEFAULTS = { claude: { fast: 'haiku', std: 'sonnet', deep: 'opus' } };
 function tierModel(host, tier, ws) {
   const user = readJson(path.join(os.homedir(), '.claude', 'team-kit-models.json'), {});
-  const v = ws?.models?.[host]?.[tier] ?? user?.[host]?.[tier];
-  return v !== undefined ? v : (TIER_DEFAULTS[host]?.[tier] ?? null);
+  return ws?.models?.claude?.[tier] ?? user?.claude?.[tier] ?? TIER_DEFAULTS.claude[tier];
 }
-/** Рівень моделі ролі для складності задачі (S/M/L); --core піднімає backend до deep. */
-const tierOf = (agent, cx, core = false) => (agent === 'team-backend' && core ? 'deep' : (MODEL_MATRIX[agent] ?? die(`Unknown agent "${agent}". Known: ${Object.keys(MODEL_MATRIX).join(', ')}`))[cx]);
-
-/** pl who [--host h]: у якому ШІ ми працюємо і як тут викликати ролі. */
+const tierOf = (agent, cx, core = false) => (agent === 'team-backend' && core ? 'deep' : (MODEL_MATRIX[agent] ?? die(`Unknown agent "${agent}"`))[cx]);
 function cmdWho({ flags }) {
   const d = detectHost(flags.host);
-  if (!d.host) {
-    log('HOST: unknown');
-    log('Не вдалося визначити ШІ за змінними оточення. Ти знаєш, у якому ШІ працюєш (Claude / Gemini / Codex): передавай --host <назва> у `model` і `run` (або задай TEAM_KIT_HOST).');
-    return;
-  }
-  log(`HOST: ${d.host} (${HOSTS[d.host].label}; ${d.via})`);
-  if (d.all.length > 1) log(`⚠ знайдено ознаки кількох ШІ (${d.all.join(', ')}): якщо хост визначено хибно, задай TEAM_KIT_HOST або --host`);
-  if (d.host === 'claude') log(`Ролі: сабагенти (Agent tool), параметр model із \`${PL} model <agent> <id>\`. Питання мені: AskUserQuestion.`);
-  else log(`Ролі: \`${PL} run <agent> <id> --prompt "<той самий текст виклику>"\` (довгі: --bg, потім \`${PL} run-wait\`); модель підбирається сама. Питання мені: звичайним текстом із нумерованими варіантами, і чекай відповіді.`);
-  log(`Моделі за складністю: ${PL} model all`);
+  log(d.host ? 'HOST: claude (Claude Code)' : 'HOST: unknown (outside Claude Code; only Claude Code is supported)');
+  log(`Roles: Claude Code Agent tool; model: ${PL} model <agent> <id>`);
 }
 
 /** pl model <agent> [<task-id>] [--core] [--host h] | pl model all [<task-id>]: яку модель брати ролі (на Claude це параметр model сабагента). */
@@ -744,7 +719,7 @@ function cmdResumeInfo({ pos }) {
   const st = loadState(root, id);
   const t = (readJson(tasksPath(root), { tasks: [] }).tasks.find((x) => x.id === id)) ?? {};
   log(`task ${id}: stage ${t.stage ?? '?'}, ${t.status ?? '?'}, complexity ${st.complexity ?? 'not set'}, design ${st.design ?? 'not set'}, QA depth ${st.depth ?? 'not set'}`);
-  log(`now running in: ${detectHost().host ?? 'unknown'} (задачу можна продовжити в будь-якому ШІ: /resume ${id}, стан лежить у .pipeline/${id}/)`);
+  log(`now running in: ${detectHost().host ?? 'unknown'} (продовжити в Claude Code: /resume ${id}, стан лежить у .pipeline/${id}/)`);
   log(`gates: review ${verdictOf(root, id, 'review.json') ?? '-'} · qa ${verdictOf(root, id, 'qa.json') ?? verdictOf(root, id, 'qa-mobile.json') ?? '-'} · verify ${verdictOf(root, id, 'verify.json') ?? '-'}`);
   let dirty = false;
   for (const r of st.repos) {
@@ -1090,31 +1065,6 @@ function cmdConventions() {
 // --------------------------------------------------------- mobile / sim
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const which = (bin) => spawnSync(process.platform === 'win32' ? 'where' : 'which', [bin], { encoding: 'utf8' }).status === 0;
-/** Шлях до CLI хоста: змінна TEAM_KIT_<HOST>_BIN → PATH → (codex) копія, вбудована в розширення VS Code/Cursor. Повертає null, якщо не знайдено. */
-function hostBin(host) {
-  const name = HOSTS[host].bin;
-  const fromEnv = process.env[`TEAM_KIT_${host.toUpperCase()}_BIN`];
-  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
-  if (which(name)) return name;
-  if (host === 'codex') { // у панелі VS Code Codex ставиться разом із розширенням і не потрапляє в PATH
-    const found = [];
-    for (const ide of ['.vscode', '.vscode-insiders', '.cursor', '.windsurf']) {
-      const ext = path.join(os.homedir(), ide, 'extensions');
-      if (!fs.existsSync(ext)) continue;
-      for (const d of fs.readdirSync(ext).filter((x) => x.startsWith('openai.chatgpt-'))) {
-        const bin = path.join(ext, d, 'bin');
-        if (!fs.existsSync(bin)) continue;
-        for (const a of fs.readdirSync(bin)) {
-          const f = path.join(bin, a, process.platform === 'win32' ? 'codex.exe' : 'codex');
-          if (fs.existsSync(f)) found.push({ f, t: fs.statSync(f).mtimeMs });
-        }
-      }
-    }
-    found.sort((x, y) => y.t - x.t);
-    if (found[0]) return found[0].f;
-  }
-  return null;
-}
 class SimError extends Error {}
 const fail = (m) => { throw new SimError(m); };
 function tool(bin, args, opts = {}) {
@@ -1886,7 +1836,7 @@ const FORMAT_FILE = /\.(ts|tsx|js|jsx|mjs|cjs|vue|css|scss|json)$/;
 const PRETTIER_CONFIGS = ['.prettierrc', '.prettierrc.json', '.prettierrc.json5', '.prettierrc.js', '.prettierrc.cjs', '.prettierrc.mjs', '.prettierrc.ts', '.prettierrc.yaml', '.prettierrc.yml', '.prettierrc.toml', 'prettier.config.js', 'prettier.config.cjs', 'prettier.config.mjs', 'prettier.config.ts'];
 /** Конфіги eslint (flat і старі): без них eslint не запускаємо. */
 const ESLINT_CONFIGS = ['eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs', 'eslint.config.ts', 'eslint.config.mts', 'eslint.config.cts', '.eslintrc', '.eslintrc.js', '.eslintrc.cjs', '.eslintrc.json', '.eslintrc.yml', '.eslintrc.yaml'];
-/** Ролі-розробники: після їх запуску в Gemini/Codex проганяємо ті самі перевірки, що й hook post-edit у Claude. */
+/** Ролі-розробники: для post-edit перевірок. */
 const DEV_ROLES = new Set(['team-backend', 'team-frontend', 'team-mobile']);
 /** Скільки рядків проблем максимум повертаємо агенту за раз (решта — «ще N»), щоб не роздувати контекст. */
 const POST_EDIT_MAX_LINES = 10;
@@ -2016,7 +1966,7 @@ function cmdPostEdit() {
   process.exit(0);
 }
 
-/** Змінені й нові файли робочої копії в теці сервісу (для перевірок після ролі в Gemini/Codex). */
+/** Змінені й нові файли робочої копії в теці сервісу (для перевірок змінених файлів). */
 function changedFilesIn(root, svcPath) {
   const dir = path.resolve(root, svcPath);
   const top = spawnSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' });
@@ -2029,7 +1979,7 @@ function changedFilesIn(root, svcPath) {
     .filter((f) => !/(^|\/)node_modules\//.test(f));
 }
 
-/** pl check-files <file..> | --service <name>: ті самі перевірки, що й hook post-edit (для Gemini/Codex і вручну). Exit 1 — є проблеми. */
+/** pl check-files <file..> | --service <name>: ті самі перевірки, що й hook post-edit (для ручної перевірки). Exit 1 — є проблеми. */
 function cmdCheckFiles({ pos, flags }) {
   const { root, ws } = loadWorkspace();
   /** Файли для перевірки: передані явно або всі змінені в сервісі. */
@@ -2126,12 +2076,6 @@ function cmdUsageHook() {
   process.exit(0);
 }
 
-/** Токени Codex з логу `codex exec` (рядок «tokens used …»), якщо він є; інакше null. */
-function codexTokens(raw) {
-  const m = /tokens used[:\s]*([\d,\s]+)/i.exec(String(raw ?? ''));
-  return m ? Number(m[1].replace(/[,\s]/g, '')) || null : null;
-}
-
 /** Вага токенів для частки витрат: читання з кешу ~10× дешевше за звичайний вхід, запис у кеш ~1.25×. */
 const usageWeight = (e) => (e.input ?? 0) + (e.cacheWrite ?? 0) * 1.25 + (e.cacheRead ?? 0) * 0.1 + (e.output ?? 0) * 5 + (e.totalTokens ?? 0);
 
@@ -2167,7 +2111,7 @@ function cmdStats({ pos, flags }) {
     a.agent, `${a.runs}${a.failed ? ` (${a.failed} failed)` : ''}`, [...a.models].join(',') || '-', a.tools || '-', a.ms ? (a.ms / 60000).toFixed(1) : '-',
     short(a.input), short(a.cacheRead), short(a.cacheWrite), short(a.output), a.totalTokens ? short(a.totalTokens) : '-', `${Math.round((usageWeight(a) / total) * 100)}%`,
   ]));
-  log('share = weighted tokens (cache read ×0.1, cache write ×1.25, output ×5; model price not included); "other" = Codex total tokens. Gemini runs are logged without tokens.');
+  log('share = weighted tokens (cache read ×0.1, cache write ×1.25, output ×5; model price not included); "other" = events with total token counts.');
 }
 
 // ------------------------------- hooks: межі запису, ліміт викликів, формат відповіді субагента
@@ -2356,7 +2300,7 @@ function cmdReplyCheck() {
   process.exit(0);
 }
 
-/** Змінені файли в усіх сервісах workspace (для перевірки меж запису після ролі в Gemini/Codex). */
+/** Змінені файли в усіх сервісах workspace (для перевірки меж запису). */
 function changedFilesAll(root, ws) {
   /** Унікальні шляхи (кілька сервісів можуть жити в одному репозиторії). */
   const seen = new Set();
@@ -2435,7 +2379,7 @@ function cmdBashTrim() {
   process.exit(0);
 }
 
-/** pl quiet <команда…>: запускає команду, друкує скорочений вивід, повний — у .pipeline/logs/; код виходу той самий (для Gemini/Codex і вручну). */
+/** pl quiet <команда…>: запускає команду, друкує скорочений вивід, повний — у .pipeline/logs/; код виходу той самий (для ручної перевірки). */
 function cmdQuiet() {
   const argv = process.argv.slice(3).filter((a, i) => !(i === 0 && a === '--'));
   if (!argv.length) die('Usage: quiet <command…>   (runs it, prints only the important part, saves the full log)');
@@ -2596,11 +2540,6 @@ function cmdDoctor() {
     const base = readJson(f, {})?.env?.ANTHROPIC_BASE_URL;
     if (base && !/anthropic\.com/.test(base)) warn(`${f}: ANTHROPIC_BASE_URL=${base}: запити йдуть не в Anthropic (залишок DeepSeek?). Прибери з блока env ключі ANTHROPIC_* і TEAM_KIT_* та перезавантаж вікно`);
   }
-  for (const h of ['gemini', 'codex']) {
-    if (!hostBin(h)) continue;
-    const n = fs.existsSync(SKILL_DIRS[h]) ? fs.readdirSync(SKILL_DIRS[h]).filter((d) => fs.existsSync(path.join(SKILL_DIRS[h], d, '.team-kit'))).length : 0;
-    n ? ok(`${HOSTS[h].label}: ${HOSTS[h].bin} знайдено, команд/скілів набору: ${n}`) : warn(`${HOSTS[h].label}: ${HOSTS[h].bin} знайдено, але команд набору нема: ${PL} adapt`);
-  }
   for (const a of Object.keys(MODEL_MATRIX)) {
     fs.existsSync(path.join(home, 'agents', `${a}.md`)) ? null : warn(`agent ${a} not installed in ~/.claude/agents`);
   }
@@ -2641,225 +2580,8 @@ function cmdDoctor() {
     }
   }
 }
-// ------------------------------------------------------ запуск ролей у Gemini / Codex (там, де немає сабагентів Claude)
-/** Глобальні налаштування Antigravity CLI: тут лежать дозволи для безголового режиму. */
-const AGY_SETTINGS = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json');
-/** Дозволи, потрібні тестувальнику (без коментарів у кінці рядка: agy тоді ігнорує правило мовчки). */
-const AGY_ALLOW_BASE = ['command(ls)', 'command(cat)', 'command(grep)', 'command(head)', 'command(tail)', 'command(mkdir)', 'command(pwd)', 'command(echo)', 'command(node)', 'command(npm)', 'command(npx)'];
-const AGY_ALLOW_MOBILE = ['command(maestro)', 'command(xcrun)', 'command(adb)'];
-const AGY_DENY = ['command(rm -rf)', 'command(git push)'];
-/** Безпечно додає правила в settings.json agy: нічого не стирає, робить копію, не чіпає зіпсований JSON. */
-function mergeAgySettings(allow, deny, { dry = false } = {}) {
-  let cfg = {};
-  if (fs.existsSync(AGY_SETTINGS)) {
-    try { cfg = JSON.parse(fs.readFileSync(AGY_SETTINGS, 'utf8') || '{}'); } catch (e) { die(`${AGY_SETTINGS} — некоректний JSON (${e.message}); виправ вручну, я його не чіпаю`); }
-  }
-  cfg.permissions = cfg.permissions ?? {};
-  const addTo = (key, rules) => {
-    const cur = Array.isArray(cfg.permissions[key]) ? cfg.permissions[key] : [];
-    const added = rules.filter((r) => !cur.includes(r));
-    cfg.permissions[key] = [...cur, ...added];
-    return added;
-  };
-  const added = [...addTo('allow', allow), ...addTo('deny', deny)];
-  if (added.length && !dry) {
-    fs.mkdirSync(path.dirname(AGY_SETTINGS), { recursive: true });
-    if (fs.existsSync(AGY_SETTINGS)) fs.copyFileSync(AGY_SETTINGS, `${AGY_SETTINGS}.bak.${Date.now()}`);
-    fs.writeFileSync(AGY_SETTINGS, JSON.stringify(cfg, null, 2) + '\n');
-  }
-  return added;
-}
-
-/** Запускає CLI ШІ без інтерфейсу і повертає { ok, text, raw, status }. TEAM_KIT_HOST передається в оточення, щоб `pl who` усередині знав, де він. */
-function runCli(host, prompt, { cwd, timeoutSec = 180, model, mode } = {}) {
-  let cmd; let args;
-  if (host === 'gemini') {
-    cmd = 'agy'; args = ['-p', prompt, '--output-format', 'json', '--mode', mode ?? 'accept-edits', ...(model ? ['--model', model] : [])];
-  } else if (host === 'codex') {
-    cmd = hostBin('codex') ?? 'codex'; args = ['exec', '--skip-git-repo-check', '-s', mode ?? 'workspace-write', ...(model ? ['-m', model] : []), prompt];
-  } else { // claude -p: запасний шлях (у самому Claude Code ролі йдуть сабагентами); не перевірено
-    cmd = 'claude'; args = ['-p', prompt, '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', ...(model ? ['--model', model] : [])];
-  }
-  const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', timeout: timeoutSec * 1000, maxBuffer: 1 << 28, env: { ...process.env, TEAM_KIT_HOST: host } });
-  const raw = `${r.stdout ?? ''}${r.stderr ? `\n${r.stderr}` : ''}`;
-  if (r.error) return { ok: false, text: '', raw: r.error.code === 'ETIMEDOUT' ? `timeout ${timeoutSec}s` : r.error.message, status: null };
-  if (host === 'gemini') {
-    try {
-      const j = JSON.parse(r.stdout);
-      return { ok: j.status === 'SUCCESS' && Boolean(j.response), text: j.response ?? '', raw, status: j.status };
-    } catch { return { ok: false, text: '', raw, status: r.status }; }
-  }
-  return { ok: r.status === 0 && Boolean((r.stdout ?? '').trim()), text: (r.stdout ?? '').trim(), raw, status: r.status };
-}
-
-/** Чому зовнішній запуск не вдався — одним словом, щоб PM знав, що казати користувачу. */
-function failReason(raw) {
-  if (/permission|auto-denied|not allowed/i.test(raw)) return 'PERMISSIONS';
-  if (/quota|rate.?limit|exhausted|resource.?exhausted|\b429\b/i.test(raw)) return 'QUOTA';
-  if (/sign.?in|log.?in|unauthori[sz]ed|credential|not authenticated|\b401\b/i.test(raw)) return 'AUTH';
-  if (/timeout/i.test(raw)) return 'TIMEOUT';
-  return 'UNKNOWN';
-}
-
-
-/** Усі ролі й команди однакові в усіх ШІ; тут лише запуск ролей там, де немає сабагентів (Gemini, Codex). */
-const SHELL_RULES = 'SHELL RULES (your command monitor auto-rejects anything else): run ONE simple command per call. Never use `|`, `&&`, `||`, `;`, `>`, `>>`, `<`, `$(...)`, backticks or `&`; no `cd x && ...` (you already are in the workspace root), no shell variables. To save output use the command\'s own flag (`eyes text --out name`), to write a file use your file tool, to read a file use `cat <file>` alone. JavaScript for `eyes eval` and Maestro YAML for `eyes flow` go into a file under .pipeline/<id>/eyes/ and run as `eyes eval --file <path>` / `eyes flow --file <path>`. If a command was rejected, do not retry it in another disguise: split it into simple ones.';
-/** Ролі, які не мають змінювати код застосунку: після запуску перевіряємо відбиток змін. */
-const READ_ONLY_ROLES = new Set(['team-scout', 'team-reviewer', 'team-qa', 'team-qa-mobile']);
-
-/** Текст інструкцій ролі (agents/<роль>.md без службового заголовка). */
-function agentBody(agent) {
-  const kit = path.dirname(KIT_DIR);
-  const file = [path.join(os.homedir(), '.claude', 'agents', `${agent}.md`), path.join(kit, 'agents', `${agent}.md`)].find((f) => fs.existsSync(f)) ?? die(`Не знайшов інструкції ролі ${agent}`);
-  return fs.readFileSync(file, 'utf8').replace(/^---[\s\S]*?\n---\n/, '');
-}
-/** Скільки секунд ролі дозволено працювати: QA — за глибиною тестування (як і ліміт самого тестувальника), решта за типом ролі. */
-function roleTimeout(ws, root, id, agent) {
-  if (agent === 'team-qa' || agent === 'team-qa-mobile') {
-    const depth = id && id !== 'adhoc' ? taskDepth(root, ws, id) : null;
-    const base = ws.qa?.budgetMin?.[depth] ?? BUDGET_MIN[depth] ?? BUDGET_MIN.deep;
-    return Number(ws.qa?.timeoutSec ?? Math.round((base * 1.6 + 5 + (agent === 'team-qa-mobile' ? 40 : 0)) * 60));
-  }
-  return { 'team-scout': 600, 'team-reviewer': 1200, 'team-designer': 1800 }[agent] ?? 3600;
-}
-/** Виконує роль у вказаному ШІ без інтерфейсу. Повертає { ok, text, reason, detail, logFile }. */
-function runRole({ root, ws, id, agent, host, prompt, model, timeoutSec, inline = false }) {
-  const dir = path.join(taskDir(root, id), 'run');
-  fs.mkdirSync(dir, { recursive: true });
-  const promptFile = path.join(dir, `${agent}.prompt.md`);
-  const logFile = path.join(dir, `${agent}.log`);
-  const isQa = agent === 'team-qa' || agent === 'team-qa-mobile';
-  fs.writeFileSync(promptFile, [
-    `# Role run: ${agent}, task ${id}`,
-    '',
-    `You are the "${agent}" role of a multi-agent team, started headless by a command line helper inside ${HOSTS[host].label}. Everything below is your complete job description.`,
-    '- Where it says Read/Write/Edit/Bash, use your own file and terminal tools. Ignore any "tools:" or "model:" lines.',
-    `- Run commands from the workspace root (your current directory). \`${PL}\` is available.`,
-    `- ${SHELL_RULES}`,
-    ...(isQa ? [`- You have no browser tools of your own: use ONLY \`${PL} eyes …\`, \`mail …\` and \`compare …\` to see and use the app. Evidence must be files made by these commands. The time limit is enforced by them.`] : []),
-    ...(READ_ONLY_ROLES.has(agent) ? ['- NEVER change application code: follow the WRITE limits in your instructions.'] : []),
-    '- Do NOT run the `stamp` command and do not commit: the orchestrator does both after you finish.',
-    `- Long noisy commands (tests, builds, installs): run them as \`${PL} quiet <command>\` — it prints only the important part and saves the full log under .pipeline/logs/.`,
-    '- Your final message must be the short reply described at the end of the instructions.',
-    '',
-    '---',
-    agentBody(agent),
-    '---',
-    '# Call',
-    prompt,
-    '',
-  ].join('\n'));
-  if (inline) return { ok: true, inline: true, promptFile }; // без вкладеного запуску: роль виконає сам оркестратор у цьому ж вікні
-  const st = READ_ONLY_ROLES.has(agent) && fs.existsSync(statePath(root, id)) ? loadState(root, id) : null;
-  const before = st ? fingerprint(st, auditSpecs(ws)) : null;
-  const r = runCli(host, `Read the file ${path.relative(root, promptFile)} and do everything it says. It is your complete job description.`,
-    { cwd: root, timeoutSec, model, mode: host === 'codex' ? (ws.pipeline?.codexSandbox ?? 'workspace-write') : 'accept-edits' });
-  fs.writeFileSync(logFile, r.raw);
-  if (!r.ok) return { ok: false, reason: failReason(r.raw), detail: r.raw.trim().split('\n').slice(-3).join(' | ').slice(0, 300), logFile };
-  if (st && fingerprint(st, auditSpecs(ws)) !== before) return { ok: false, reason: 'CODE_MODIFIED', detail: 'роль змінила код застосунку, а не лише файли в .pipeline: перевір git diff і відкоти зайве', logFile };
-  return { ok: true, text: r.text, logFile };
-}
-const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
-
-/** pl run <agent> [<task-id>] --prompt "<текст>" | --prompt-file <файл> [--bg] [--model m] [--host h] [--timeout сек] [--core] */
-async function cmdRun({ pos, flags }) {
-  const agent = pos[0] ?? die('Usage: run <agent> [<task-id>] --prompt "<text>" | --prompt-file <file> [--bg|--inline] [--model m] [--host h] [--timeout sec] [--core]');
-  if (!MODEL_MATRIX[agent]) die(`Unknown agent "${agent}". Known: ${Object.keys(MODEL_MATRIX).join(', ')}`);
-  const { root, ws } = loadWorkspace();
-  const id = pos[1] ?? currentTaskId(root) ?? 'adhoc';
-  const host = detectHost(flags.host).host ?? die('Не визначено ШІ: додай --host claude|gemini|codex (або перевір: pl who)');
-  const prompt = flags['prompt-file'] ? fs.readFileSync(path.resolve(flags['prompt-file']), 'utf8') : (typeof flags.prompt === 'string' && flags.prompt.trim() ? flags.prompt : die('Потрібен --prompt "<текст виклику>" або --prompt-file <файл>'));
-  const cx = (fs.existsSync(statePath(root, id)) ? readJson(statePath(root, id)) : null)?.complexity ?? 'M';
-  const model = flags.model ?? tierModel(host, tierOf(agent, cx, Boolean(flags.core)), ws) ?? null;
-  const timeoutSec = Number(flags.timeout ?? roleTimeout(ws, root, id, agent));
-  const dir = path.join(taskDir(root, id), 'run');
-  fs.mkdirSync(dir, { recursive: true });
-  const statusFile = path.join(dir, `${agent}.status.json`);
-  const outFile = path.join(dir, `${agent}.out`);
-  const startedAt = now();
-  const write = (o) => fs.writeFileSync(statusFile, JSON.stringify({ agent, host, model, startedAt, ...o }, null, 2) + '\n');
-
-  if (flags.inline) { // запасний шлях: вкладений запуск неможливий (пісочниця/мережа) — оркестратор сам виконує роль за файлом
-    const r = runRole({ root, ws, id, agent, host, prompt, model, timeoutSec, inline: true });
-    log(`RUN_INLINE ${agent}: виконай цю роль САМ, у цьому ж вікні, суворо за файлом ${path.relative(root, r.promptFile)} (прочитай його повністю).`
-      + `\nПісля завершення відповідай у тому ж короткому форматі, що й роль. Контекст не ізольований: ${READ_ONLY_ROLES.has(agent) ? 'для цієї ролі НЕ спирайся на spec/звіти розробників, лише на те, що дозволяє її файл.' : 'тримайся лише меж ролі.'}`);
-    return;
-  }
-  if (flags.bg) { // довга роль: запускаємо окремим процесом і одразу повертаємось; результат забирає run-wait
-    const cur = readJson(statusFile, null);
-    if (cur?.state === 'running' && cur.pid && isAlive(cur.pid)) die(`${agent} уже працює (pid ${cur.pid}). Дочекайся: ${PL} run-wait ${agent} ${id}`);
-    const args = [process.argv[1], 'run', agent, id, '--host', host, '--timeout', String(timeoutSec), ...(model ? ['--model', model] : []), ...(flags.core ? ['--core'] : []),
-      ...(flags['prompt-file'] ? ['--prompt-file', path.resolve(flags['prompt-file'])] : ['--prompt', prompt])];
-    write({ state: 'running', pid: null });
-    const out = fs.openSync(outFile, 'w');
-    const child = spawn(process.execPath, args, { cwd: process.cwd(), detached: true, stdio: ['ignore', out, out], env: process.env });
-    child.unref();
-    log(`RUN_STARTED ${agent} (хост ${host}, модель ${model ?? 'за замовчуванням CLI'}, ліміт ${Math.round(timeoutSec / 60)} хв). Дочекайся: ${PL} run-wait ${agent} ${id}`);
-    return;
-  }
-  write({ state: 'running', pid: process.pid });
-  const t0 = Date.now();
-  /** Файли, змінені ще до запуску розробника: їх не зараховуємо йому як вихід за межі. */
-  const changedBefore = DEV_ROLES.has(agent) ? changedFilesAll(root, ws) : null;
-  const r = runRole({ root, ws, id, agent, host, prompt, model, timeoutSec });
-  // журнал витрат (як hooks у Claude): час, успіх, токени Codex, якщо CLI їх надрукував
-  try {
-    const raw = r.logFile && fs.existsSync(r.logFile) ? fs.readFileSync(r.logFile, 'utf8') : '';
-    appendUsageEvent(root, id, { agent, host, model, ms: Date.now() - t0, ok: r.ok, ...(r.ok ? {} : { reason: r.reason }), ...(host === 'codex' && codexTokens(raw) ? { totalTokens: codexTokens(raw) } : {}) });
-  } catch { /* журнал не критичний */ }
-  if (!r.ok) {
-    write({ state: 'failed', exit: 6, reason: r.reason, finishedAt: now() });
-    console.log(`RUN_FAILED: ${r.reason}${r.detail ? ` — ${r.detail}` : ''}\nLog: ${path.relative(root, r.logFile)}`);
-    process.exit(6);
-  }
-  write({ state: 'done', exit: 0, finishedAt: now() });
-  log(`RUN_DONE ${agent} (хост ${host}, модель ${model ?? 'за замовчуванням CLI'})\n${r.text.split('\n').slice(0, 40).join('\n')}`);
-  // аналог hook post-edit для Gemini/Codex: перевіряємо змінені файли сервісу розробника одразу після його запуску
-  const svcName = DEV_ROLES.has(agent) ? /Service:\s*([\w.-]+)/.exec(prompt)?.[1] : null;
-  if (svcName && ws.services.some((s) => s.name === svcName)) {
-    const problems = changedFilesIn(root, getService(ws, svcName).path).flatMap((rel) => { try { return postEditChecks(root, ws, rel).problems; } catch { return []; } });
-    if (problems.length) log(`POST_CHECKS_FAILED (${svcName}): call ${agent} again with these lines before the review:\n${problemsText(problems)}`);
-  }
-  // аналог hooks agent-guard і reply-check: межі запису розробника та формат відповіді ролі
-  if (changedBefore) {
-    const outside = [...changedFilesAll(root, ws)].filter((f) => !changedBefore.has(f)).map((f) => writeScopeProblem(root, ws, agent, f)).filter(Boolean);
-    if (outside.length) log(`SCOPE_VIOLATION: ${agent} changed files outside its scope — show the user git diff and ask what to keep:\n${outside.slice(0, POST_EDIT_MAX_LINES).join('\n')}`);
-  }
-  const badReply = replyProblems(agent, r.text);
-  if (badReply.length) log(`REPLY_FORMAT: ${badReply.join('; ')} — read the role's report under .pipeline/${id}/ instead of guessing`);
-}
-
-/** pl run-wait <agent> [<task-id>] [--max сек]: чекає завершення фонової ролі. Код виходу: 0 готово, 6 збій, 10 ще працює (виклич ще раз). */
-async function cmdRunWait({ pos, flags }) {
-  const agent = pos[0] ?? die('Usage: run-wait <agent> [<task-id>] [--max sec]');
-  const { root } = loadWorkspace();
-  const id = pos[1] ?? currentTaskId(root) ?? 'adhoc';
-  const dir = path.join(taskDir(root, id), 'run');
-  const statusFile = path.join(dir, `${agent}.status.json`);
-  const outFile = path.join(dir, `${agent}.out`);
-  const max = Number(flags.max ?? 120);
-  const t0 = Date.now();
-  for (;;) {
-    const s = readJson(statusFile, null) ?? die(`Немає запуску ${agent} для ${id}: спершу ${PL} run ${agent} ${id} --prompt "…" --bg`);
-    if (s.state === 'running' && s.pid && !isAlive(s.pid)) { // процес зник без підсумку (збій, перезавантаження)
-      fs.writeFileSync(statusFile, JSON.stringify({ ...s, state: 'failed', exit: 6, reason: 'LOST', finishedAt: now() }, null, 2) + '\n');
-      log(`RUN_FAILED: LOST — процес ролі ${agent} зник без результату. Запусти ще раз.`);
-      process.exit(6);
-    }
-    if (s.state !== 'running') { // завершено: показуємо те, що роль надрукувала, і віддаємо її код виходу
-      log((fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : '').trim());
-      process.exit(s.exit ?? (s.state === 'done' ? 0 : 6));
-    }
-    if (Date.now() - t0 >= max * 1000) {
-      log(`RUN_RUNNING ${agent}: працює ${Math.round((Date.now() - Date.parse(s.startedAt)) / 60000)} хв. Виклич run-wait ще раз.`);
-      process.exit(10);
-    }
-    await sleep(Math.min(2000, Math.max(200, max * 1000 - (Date.now() - t0))));
-  }
-}
-
-/** pl pretest [<task-id>|adhoc] [--run] [--round n] [--host h]: готує diff і дає точний «сліпий» запит претестеру; з --run виконує ревʼю у поточному ШІ та друкує вердикт. */
 async function cmdPretest({ pos, flags }) {
+  if (flags.run) die('pretest --run is unsupported; call team-reviewer in Claude Code');
   const { root } = loadWorkspace();
   const id = pos[0] ?? currentTaskId(root) ?? 'adhoc';
   cmdDiff({ pos: [id] });
@@ -2868,86 +2590,7 @@ async function cmdPretest({ pos, flags }) {
   const round = flags.round ? Number(flags.round) : (t?.loops?.review ?? 0) + 1;
   const prev = round > 1 && fs.existsSync(path.join(dir, 'review.prev.json'));
   const prompt = `Review task ${id}. Round: ${round}. Diff: .pipeline/${id}/diff.patch. Changed files: .pipeline/${id}/changed_files.txt.${prev ? ` Previous review: .pipeline/${id}/review.prev.json.` : ''} Write report to .pipeline/${id}/review.json.`;
-  if (!flags.run) { log(`\nPRETEST_PROMPT (віддай ролі team-reviewer дослівно, нічого не додавай):\n${prompt}`); return; }
-  await cmdRun({ pos: ['team-reviewer', id], flags: { ...flags, prompt } });
-  cmdReview({ pos: [id] });
-}
-
-/** Скіли для не-Claude ШІ: ті самі команди (commands/*.md) і скіли (skills/*), що в Claude, у форматі SKILL.md. */
-const SKILL_DIRS = { gemini: path.join(os.homedir(), '.gemini', 'antigravity-cli', 'skills'), codex: path.join(os.homedir(), '.agents', 'skills') };
-const HOST_HOME = { gemini: path.join(os.homedir(), '.gemini'), codex: path.join(os.homedir(), '.codex') };
-/** Перетворює команду Claude (frontmatter + $ARGUMENTS) на SKILL.md для іншого ШІ. */
-function commandToSkill(name, text, host) {
-  const m = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(text);
-  const fm = m ? m[1] : ''; const body = m ? m[2] : text;
-  const desc = (/^description:\s*(.+)$/m.exec(fm)?.[1] ?? name).trim().replaceAll('"', "'");
-  const hint = /^argument-hint:\s*(.+)$/m.exec(fm)?.[1]?.trim();
-  const head = `Host: ${host}. First run \`${PL} who --host ${host}\` and follow the "Host" part of the rules it points to (roles through \`${PL} run\`, questions to me as plain text with numbered options). Add \`--host ${host}\` to every \`who\`, \`model\` and \`run\` command. My arguments for this command are the text I typed after the command name${hint ? ` (format: ${hint})` : ''}.\n\n`;
-  return `---\nname: ${name}\ndescription: "${desc}"\n---\n<!-- Claude Team Kit: generated from commands/${name}.md by "pl adapt". Do not edit: run install.sh again. -->\n${head}${body.replaceAll('$ARGUMENTS', 'my arguments (see above)').replaceAll(`${PL} who`, `${PL} who --host ${host}`)}`;
-}
-/** pl adapt [--host gemini,codex|auto] [--dry] [--remove]: ставить/оновлює/прибирає команди й скіли набору для Gemini (agy) і Codex. */
-function cmdAdapt({ flags }) {
-  const kit = path.dirname(KIT_DIR);
-  const hosts = flags.host && flags.host !== 'auto' ? String(flags.host).split(',').filter((h) => h !== 'claude') : Object.keys(SKILL_DIRS).filter((h) => hostBin(h) || fs.existsSync(HOST_HOME[h]));
-  if (!hosts.length) return log('Gemini (agy) і Codex не знайдено: нічого адаптувати (Claude Code працює напряму). Пізніше: pl adapt --host gemini,codex');
-  const cmdDir = path.join(kit, 'commands'); const skDir = path.join(kit, 'skills');
-  const cmds = fs.existsSync(cmdDir) ? fs.readdirSync(cmdDir).filter((f) => f.endsWith('.md')).map((f) => f.slice(0, -3)) : [];
-  const skills = fs.existsSync(skDir) ? fs.readdirSync(skDir).filter((f) => fs.statSync(path.join(skDir, f)).isDirectory()) : [];
-  for (const h of hosts) {
-    const dest = SKILL_DIRS[h] ?? die(`Невідомий хост "${h}": gemini | codex`);
-    const mine = (d) => fs.existsSync(path.join(dest, d, '.team-kit'));
-    const current = new Set(flags.remove ? [] : [...cmds, ...skills]);
-    let wrote = 0; let skipped = 0; let removed = 0;
-    if (fs.existsSync(dest)) for (const d of fs.readdirSync(dest)) if (mine(d) && !current.has(d)) { if (!flags.dry) fs.rmSync(path.join(dest, d), { recursive: true, force: true }); removed++; }
-    if (!flags.remove) {
-      const put = (name, write) => {
-        const target = path.join(dest, name);
-        if (fs.existsSync(target) && !mine(name)) { log(`  ⚠ ${h}: «${name}» уже є і не від набору: не чіпаю`); skipped++; return; }
-        if (!flags.dry) { fs.rmSync(target, { recursive: true, force: true }); fs.mkdirSync(target, { recursive: true }); write(target); fs.writeFileSync(path.join(target, '.team-kit'), 'claude-team-kit\n'); }
-        wrote++;
-      };
-      for (const c of cmds) put(c, (t) => fs.writeFileSync(path.join(t, 'SKILL.md'), commandToSkill(c, fs.readFileSync(path.join(cmdDir, `${c}.md`), 'utf8'), h)));
-      for (const s of skills) put(s, (t) => fs.cpSync(path.join(skDir, s), t, { recursive: true, filter: (src) => !src.endsWith('.team-kit') }));
-    }
-    log(`${flags.remove ? '✔ прибрано' : '✔'} ${h}: ${flags.remove ? `${removed} шт.` : `${wrote} команд/скілів у ${dest}${skipped ? `, пропущено ${skipped}` : ''}${removed ? `, прибрано застарілих ${removed}` : ''}`}${flags.dry ? ' (dry-run)' : ''}`);
-    if (!flags.remove && h === 'codex' && fs.existsSync(HOST_HOME.codex) && !flags.dry) cmdInstallMemory({ pos: [path.join(HOST_HOME.codex, 'AGENTS.md')] });
-  }
-  if (!flags.remove) log(`Виклик: у Gemini (agy) — /feature …; у Codex — $feature … (або /skills). Перевірка середовища: ${PL} setup`);
-}
-
-/** pl setup [gemini|codex] [--yes] [--mobile] [--probe]: готує headless-запуск ролей у Gemini/Codex: CLI, дозволи, моделі. Нічого не встановлює сам. */
-function cmdSetup({ pos, flags }) {
-  const root = findRoot(process.cwd());
-  const ws = root ? readJson(path.join(root, MANIFEST_REL), {}) : {};
-  const hosts = pos[0] ? [pos[0]] : ['gemini', 'codex'];
-  const ok = (m) => log(`  ✔ ${m}`); const warn = (m) => log(`  ⚠ ${m}`);
-  log(`Зараз: ${detectHost().host ?? 'ШІ не визначено (це нормально поза CLI)'}`);
-  for (const h of hosts) {
-    if (!HOSTS[h]) die(`Невідомий ШІ "${h}": gemini | codex`);
-    log(`\n▶ ${HOSTS[h].label}`);
-    if (!hostBin(h)) { warn(`${HOSTS[h].bin} не знайдено в PATH. ${h === 'gemini' ? 'Встановлення: curl -fsSL https://antigravity.google/cli/install.sh | bash, потім agy auth login' : 'Встановлення за документацією Codex (developers.openai.com/codex), потім codex login'}`); continue; }
-    ok(`${HOSTS[h].bin} знайдено`);
-    if (h === 'gemini') {
-      const mobile = flags.mobile || (ws.services ?? []).some((s) => s.type === 'mobile');
-      const allow = [...AGY_ALLOW_BASE, ...(mobile ? AGY_ALLOW_MOBILE : [])];
-      const missing = mergeAgySettings(allow, AGY_DENY, { dry: true });
-      if (!missing.length) ok('дозволи для headless-режиму є');
-      else if (flags.yes) { mergeAgySettings(allow, AGY_DENY); ok(`дозволи додано в ${AGY_SETTINGS} (копія файла збережена): ${missing.join(', ')}`); }
-      else warn(`не вистачає дозволів: ${missing.join(', ')}. Додати: ${PL} setup gemini --yes`);
-      const list = spawnSync('agy', ['models'], { encoding: 'utf8', timeout: 30000 });
-      if (list.status === 0 && list.stdout.trim()) {
-        ok('доступні моделі (agy models):'); log(list.stdout.trim().split('\n').slice(0, 15).map((l) => `      ${l}`).join('\n'));
-        for (const tier of ['fast', 'std', 'deep']) { const m = tierModel('gemini', tier, ws); if (m && !list.stdout.includes(m)) warn(`модель "${m}" (рівень ${tier}) не знайдена в списку: задай свою в ${path.join(os.homedir(), '.claude', 'team-kit-models.json')} → {"gemini": {"${tier}": "<назва>"}}`); }
-      } else warn('agy models не відповів (вхід не виконано?): agy auth login');
-    } else {
-      ok('дозволи задає прапорець sandbox (workspace-write); змінити: workspace.json → pipeline.codexSandbox');
-      warn(`назви моделей Codex не задані (береться модель за замовчуванням). Щоб розрізняти рівні: ${path.join(os.homedir(), '.claude', 'team-kit-models.json')} → {"codex": {"fast": "<назва>", "std": "<назва>", "deep": "<назва>"}}`);
-    }
-    if (flags.probe) {
-      const hello = runCli(h, 'Reply with one word: ok', { cwd: os.tmpdir(), timeoutSec: 120 });
-      hello.ok ? ok('headless-запуск відповідає') : warn(`headless-запуск не вдався: ${failReason(hello.raw)} (${hello.raw.trim().slice(0, 200)})`);
-    } else log(`  (повна перевірка відповіді CLI: ${PL} setup ${h} --probe)`);
-  }
+  log(`\nPRETEST_PROMPT (віддай ролі team-reviewer дослівно, нічого не додавай):\n${prompt}`);
 }
 
 // ------------------------------------------------------ eyes / mail / compare (див. eyes.mjs)
@@ -3014,13 +2657,8 @@ const HELP = `Claude Team Kit — ${PL} <command>
   stamp <id> <qa|qa-mobile>      tie a QA verdict to the current code (commit requires a fresh stamp; refused if coverage < depth)
   coverage <id> [mobile|web]     are there enough test cases and categories for the task's QA depth?
   playbook [design]              the tester's case catalogue (forms, fields, gestures, interruptions, network…); "playbook design" = the designer handbook
-  who [--host h]                  which AI is running this (claude | gemini | codex) and how to call roles here
-  run <agent> [<id>] --prompt "…" [--bg] [--model m] [--host h]
-                                 run a role in Gemini/Codex (no subagents there): same instructions, headless; --bg for long roles
-  run-wait <agent> [<id>] [--max s]   wait for a --bg role (exit 0 done, 6 failed, 10 still running: call again)
-  pretest [<id>|adhoc] [--run]    the Pretester as a standalone command: prepares the diff and the exact blind prompt; --run does the review in the current AI and prints the verdict
-  adapt [--host gemini,codex|auto] [--dry|--remove]   install the kit's commands and skills for Gemini (agy) and Codex
-  setup [gemini|codex] [--yes] [--probe]   check the CLI, permissions and model names for headless role runs
+  who                            report Claude Code context
+  pretest [<id>|adhoc]           prepare the blind review prompt for team-reviewer
   duo [on|off|setup]              iPhone Duo: readiness (SDK 58, Xcode 27.1, packages), switch the mode, install expo-hinge & co (setup [--service s] [--all] [--dry])
   model <agent> [<id>] [--core] [--host h]   the model for the role by task complexity (S/M/L) in the current AI; "model all" shows the table
   resume-info <id>               after an interruption: stage, branches, uncommitted changes, gates
@@ -3045,8 +2683,7 @@ const RULES_SKIP = {
   resume: ['Direct commands'],
   direct: ['Links between projects', 'Switching AI', 'stage:1', 'stage:2', 'stage:6'],
 };
-/** Рядки розділу Host, потрібні лише Gemini/Codex: у Claude Code їх не друкуємо. */
-const NON_CLAUDE_HOST_LINES = [/^\s*- \*\*Gemini \/ Codex\*\*/, /^- \*\*No shell but an MCP tool/, /^- \*\*Shell discipline in Gemini/];
+
 
 /** Текст правил оркестратора для профілю: feature | resume | direct | pretest | all (повний, як раніше). */
 function rulesText(profile, host, lang) {
@@ -3058,7 +2695,7 @@ function rulesText(profile, host, lang) {
   const title = (sec) => sec.split('\n')[0].replace(/^## /, '');
   /** Стадія → її частина розділу Stages. */
   const stageParts = (sec) => sec.split(/\n(?=\*\*\d)/).map((part) => ({ part, key: /^\*\*(\d(\+\d)?)\./.exec(part)?.[1] ?? null }));
-  const forHost = (sec) => (host === 'claude' ? sec.split('\n').filter((l) => !NON_CLAUDE_HOST_LINES.some((re) => re.test(l))).join('\n') : sec);
+  const forHost = (sec) => sec;
   if (profile === 'pretest') {
     const hostSec = sections.find((sec) => title(sec).startsWith('Host'));
     const stage3 = sections.flatMap(stageParts).find((x) => x.key === '3')?.part ?? ''; // стадії «**N.» можуть стояти в різних розділах
@@ -3069,7 +2706,7 @@ function rulesText(profile, host, lang) {
     if (title(sec).startsWith('Host')) return forHost(sec);
     return stageParts(sec).filter((x) => !x.key || !skip.includes(`stage:${x.key}`)).map((x) => x.part).join('\n');
   });
-  return `${out.join('\n')}\n\n(Rules profile "${profile}": omitted ${skip.map((n) => n.replace('stage:', 'stage ')).join(', ')}${host === 'claude' ? ', Gemini/Codex-only lines' : ''}. Need one of them? \`${PL} rules all\`.)\n`;
+  return `${out.join('\n')}\n\n(Rules profile "${profile}": omitted ${skip.map((n) => n.replace('stage:', 'stage ')).join(', ')}. Need one of them? \`${PL} rules all\`.)\n`;
 }
 
 const COMMANDS = {
@@ -3083,7 +2720,7 @@ const COMMANDS = {
   playbook: ({ pos }) => process.stdout.write(fs.readFileSync(path.join(KIT_DIR, pos[0] === 'design' ? 'DESIGN_PLAYBOOK.md' : 'QA_PLAYBOOK.md'), 'utf8')), comments: cmdComments, sim: cmdSim, screen: cmdScreen,
   services: cmdServices, start: cmdStart, diff: cmdDiff, owner: cmdOwner, verify: cmdVerify, mark: cmdMark,
   commit: cmdCommit, rollback: cmdRollback, deploy: cmdDeploy, status: cmdStatus, scaffold: cmdScaffold,
-  review: cmdReview, waive: cmdWaive, eyes: cmdEyes, mail: cmdMail, compare: cmdCompare, 'design-shot': cmdDesignShot, model: cmdModel, 'resume-info': cmdResumeInfo, duo: cmdDuo, who: cmdWho, run: cmdRun, 'run-wait': cmdRunWait, pretest: cmdPretest, adapt: cmdAdapt, setup: cmdSetup, doctor: cmdDoctor, template: cmdTemplate, guard: cmdGuard,
+  review: cmdReview, waive: cmdWaive, eyes: cmdEyes, mail: cmdMail, compare: cmdCompare, 'design-shot': cmdDesignShot, model: cmdModel, 'resume-info': cmdResumeInfo, duo: cmdDuo, who: cmdWho, pretest: cmdPretest, doctor: cmdDoctor, template: cmdTemplate, guard: cmdGuard,
   'install-hook': cmdInstallHook, 'uninstall-hook': cmdUninstallHook,
   'post-edit': cmdPostEdit, 'usage-hook': cmdUsageHook, 'agent-guard': cmdAgentGuard, 'reply-check': cmdReplyCheck,
   'bash-trim': cmdBashTrim, 'session-context': cmdSessionContext, quiet: cmdQuiet, 'check-files': cmdCheckFiles, stats: cmdStats,

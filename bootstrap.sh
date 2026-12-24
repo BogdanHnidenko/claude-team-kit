@@ -11,8 +11,8 @@ while [ $# -gt 0 ]; do
     --repo) shift; REPO="${1:-}" ;;
     --ref)  shift; REF="${1:-}" ;;
     --zip)  shift; ZIP="${1:-}" ;;
-    --link|--no-adapt) INSTALL_ARGS+=("$1") ;;
-    --hosts) INSTALL_ARGS+=("$1" "${2:-auto}"); shift ;;
+    --link) INSTALL_ARGS+=("$1") ;;
+    *) echo "Unsupported option: $1" >&2; exit 1 ;;
   esac
   shift
 done
